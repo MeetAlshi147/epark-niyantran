@@ -1,0 +1,1327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Smart Parking Management System</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Razorpay Official Checkout SDK -->
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <!-- Custom Styling -->
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col">
+
+  <!-- TOP HEADER & NAVBAR -->
+  <header class="bg-slate-900 border-b border-slate-800 sticky top-0 z-40 shadow-lg">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+      <div class="flex items-center justify-between h-16">
+        
+        <!-- Brand & System Title -->
+        <div class="flex items-center space-x-3">
+          <div class="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center text-white font-bold shadow-md shadow-blue-500/20">
+            <i data-lucide="parking-circle" class="w-6 h-6"></i>
+          </div>
+          <div>
+            <div class="flex items-center space-x-2">
+              <h1 class="text-lg font-bold tracking-tight text-white">SMART PARKING MANAGEMENT</h1>
+              <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                Hybrid MVP v1.1
+              </span>
+            </div>
+            <p class="text-xs text-slate-400">Marketplace &amp; College Campus Parking System</p>
+          </div>
+        </div>
+
+        <!-- Central Clock & System Status -->
+        <div class="hidden md:flex items-center space-x-6 text-sm">
+          <div class="flex items-center space-x-2 bg-slate-800/80 px-3 py-1.5 rounded-lg border border-slate-700">
+            <i data-lucide="clock" class="w-4 h-4 text-blue-400"></i>
+            <span id="liveClock" class="font-mono font-medium text-slate-200">--:--:--</span>
+          </div>
+
+          <div class="flex items-center space-x-2 text-xs">
+            <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
+            <span class="text-slate-300">Backend API Online</span>
+          </div>
+        </div>
+
+        <!-- Operator & Role Switcher -->
+        <div class="flex items-center space-x-3">
+          <div class="flex items-center space-x-2 bg-slate-800 px-3 py-1.5 rounded-lg border border-slate-700">
+            <i data-lucide="user-check" class="w-4 h-4 text-indigo-400"></i>
+            <select id="operatorSelect" class="bg-transparent text-xs font-medium text-slate-200 focus:outline-none cursor-pointer">
+              <option value="OP-ATTENDANT-01">Attendant (Gate 1)</option>
+              <option value="OP-ATTENDANT-02">Attendant (Gate 2)</option>
+              <option value="ADMIN-SUPERVISOR">Supervisor / Admin</option>
+              <option value="AGENCY-ENFORCER">Agency Enforcer (10% Share)</option>
+            </select>
+          </div>
+
+          <!-- Quick 11:59 PM Clearance trigger -->
+          <button id="quickClearanceBtn" title="Run End-of-Day 11:59 PM Clearance" class="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 rounded-lg text-xs font-semibold flex items-center space-x-1 transition">
+            <i data-lucide="moon" class="w-3.5 h-3.5"></i>
+            <span class="hidden sm:inline">11:59 PM Sweep</span>
+          </button>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- NAVIGATION TABS -->
+    <div class="bg-slate-900/60 border-t border-slate-800/60 px-4 sm:px-6 lg:px-8">
+      <div class="max-w-7xl mx-auto flex space-x-2 py-2 overflow-x-auto text-sm">
+        <button data-tab="tab-attendant" class="tab-btn active px-3.5 py-1.5 rounded-lg font-medium text-xs flex items-center space-x-1.5 transition">
+          <i data-lucide="scan-line" class="w-4 h-4"></i>
+          <span>Attendant Terminal</span>
+        </button>
+        <button data-tab="tab-slots" class="tab-btn px-3.5 py-1.5 rounded-lg font-medium text-xs text-slate-400 hover:text-white transition flex items-center space-x-1.5">
+          <i data-lucide="layout-grid" class="w-4 h-4"></i>
+          <span>Live Parking Grid</span>
+        </button>
+        <button data-tab="tab-active-sessions" class="tab-btn px-3.5 py-1.5 rounded-lg font-medium text-xs text-slate-400 hover:text-white transition flex items-center space-x-1.5">
+          <i data-lucide="timer" class="w-4 h-4"></i>
+          <span>Active Sessions</span>
+        </button>
+        <button data-tab="tab-gateways" class="tab-btn px-3.5 py-1.5 rounded-lg font-medium text-xs text-emerald-400 hover:text-emerald-300 transition flex items-center space-x-1.5 bg-emerald-950/30 border border-emerald-500/30">
+          <i data-lucide="plug-zap" class="w-4 h-4"></i>
+          <span>API Gateways (VAHAN / SMS / Razorpay)</span>
+        </button>
+        <button data-tab="tab-exceptions" class="tab-btn px-3.5 py-1.5 rounded-lg font-medium text-xs text-slate-400 hover:text-white transition flex items-center space-x-1.5">
+          <i data-lucide="alert-triangle" class="w-4 h-4"></i>
+          <span>Exceptions &amp; Bans</span>
+          <span id="exceptionsBadge" class="hidden ml-1 px-1.5 py-0.2 bg-rose-500 text-white rounded-full text-[10px]">0</span>
+        </button>
+        <button data-tab="tab-tariff" class="tab-btn px-3.5 py-1.5 rounded-lg font-medium text-xs text-slate-400 hover:text-white transition flex items-center space-x-1.5">
+          <i data-lucide="calculator" class="w-4 h-4"></i>
+          <span>Tariff &amp; Boundary Tests</span>
+        </button>
+        <button data-tab="tab-iot" class="tab-btn px-3.5 py-1.5 rounded-lg font-medium text-xs text-slate-400 hover:text-white transition flex items-center space-x-1.5">
+          <i data-lucide="cpu" class="w-4 h-4"></i>
+          <span>ESP32 / IoT Layer</span>
+        </button>
+        <button data-tab="tab-sms" class="tab-btn px-3.5 py-1.5 rounded-lg font-medium text-xs text-slate-400 hover:text-white transition flex items-center space-x-1.5">
+          <i data-lucide="message-square" class="w-4 h-4"></i>
+          <span>SMS Gateway &amp; Phone</span>
+        </button>
+        <button data-tab="tab-reports" class="tab-btn px-3.5 py-1.5 rounded-lg font-medium text-xs text-slate-400 hover:text-white transition flex items-center space-x-1.5">
+          <i data-lucide="bar-chart-3" class="w-4 h-4"></i>
+          <span>Agency &amp; Finance</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- STATS SUMMARY METRICS -->
+  <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 w-full">
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      
+      <div class="glass-panel p-3 rounded-xl border border-slate-800">
+        <div class="text-[11px] text-slate-400 font-medium">Total Bays</div>
+        <div class="text-xl font-bold text-white mt-0.5" id="metricTotalBays">28</div>
+        <div class="text-[10px] text-slate-500 mt-0.5">12 2W • 16 4W</div>
+      </div>
+
+      <div class="glass-panel p-3 rounded-xl border border-slate-800">
+        <div class="text-[11px] text-emerald-400 font-medium">Available Bays</div>
+        <div class="text-xl font-bold text-emerald-400 mt-0.5" id="metricVacantBays">--</div>
+        <div class="text-[10px] text-slate-500 mt-0.5">Ready for parking</div>
+      </div>
+
+      <div class="glass-panel p-3 rounded-xl border border-slate-800">
+        <div class="text-[11px] text-blue-400 font-medium">Active Parked</div>
+        <div class="text-xl font-bold text-blue-400 mt-0.5" id="metricOccupiedBays">--</div>
+        <div class="text-[10px] text-slate-500 mt-0.5">Live sessions</div>
+      </div>
+
+      <div class="glass-panel p-3 rounded-xl border border-slate-800">
+        <div class="text-[11px] text-indigo-400 font-medium">Total Revenue</div>
+        <div class="text-xl font-bold text-indigo-300 mt-0.5" id="metricRevenue">₹0</div>
+        <div class="text-[10px] text-slate-500 mt-0.5">Collected today</div>
+      </div>
+
+      <div class="glass-panel p-3 rounded-xl border border-slate-800">
+        <div class="text-[11px] text-amber-400 font-medium">Agency Share (10%)</div>
+        <div class="text-xl font-bold text-amber-300 mt-0.5" id="metricAgencyShare">₹0</div>
+        <div class="text-[10px] text-slate-500 mt-0.5">Parking agency fee</div>
+      </div>
+
+      <div class="glass-panel p-3 rounded-xl border border-slate-800">
+        <div class="text-[11px] text-rose-400 font-medium">Pending &amp; Overdue</div>
+        <div class="text-xl font-bold text-rose-400 mt-0.5" id="metricPendingAmount">₹0</div>
+        <div class="text-[10px] text-slate-500 mt-0.5">Exceptions queue</div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- MAIN TAB CONTENT AREA -->
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex-1 w-full">
+
+    <!-- TAB 1: ATTENDANT TERMINAL (ENTRY & EXIT WORKFLOW) -->
+    <div id="tab-attendant" class="tab-content block space-y-6">
+      
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+
+        <!-- STEP 1 & 2: VEHICLE ENTRY TERMINAL -->
+        <div class="glass-panel-accent rounded-2xl p-5 border border-blue-500/30 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between pb-3 border-b border-slate-800">
+              <div class="flex items-center space-x-2">
+                <span class="w-7 h-7 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-xs">1</span>
+                <div>
+                  <h3 class="text-base font-bold text-white">Vehicle Entry Registration</h3>
+                  <p class="text-xs text-slate-400">Capture plate, check Masters India VAHAN API &amp; allocate bay</p>
+                </div>
+              </div>
+              <span class="px-2 py-0.5 bg-blue-500/20 text-blue-400 rounded-md text-[11px] font-semibold">Front Camera</span>
+            </div>
+
+            <!-- Quick Presets -->
+            <div class="mt-4">
+              <label class="block text-xs font-semibold text-slate-300 mb-1.5">Preset Test Vehicles (From Spec &amp; VAHAN):</label>
+              <div class="flex flex-wrap gap-1.5">
+                <button type="button" class="preset-btn px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded border border-slate-700" data-plate="MH12AB1234" data-category="4W">MH 12 AB 1234 (Creta)</button>
+                <button type="button" class="preset-btn px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs rounded border border-slate-700" data-plate="MH14CD5678" data-category="4W">MH 14 CD 5678 (Fine ₹500)</button>
+                <button type="button" class="preset-btn px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded border border-slate-700" data-plate="KA05MJ4020" data-category="2W">KA 05 MJ 4020 (Two-Wheeler)</button>
+                <button type="button" class="preset-btn px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded border border-slate-700" data-plate="DL01CA9988" data-category="4W">DL 01 CA 9988 (Swift)</button>
+                <button type="button" class="preset-btn px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-rose-300 text-xs rounded border border-slate-700" data-plate="HR26DK8372" data-category="4W">HR 26 DK 8372 (Banned)</button>
+                <button type="button" class="preset-btn px-2.5 py-1 bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 text-xs rounded border border-rose-500/50 font-bold" data-plate="FAKE99XX0000" data-category="4W">FAKE 99 XX 0000 (Non-Existent!)</button>
+              </div>
+            </div>
+
+            <!-- Authentic Indian Number Plate Interactive Render -->
+            <div class="mt-4 flex flex-col items-center justify-center p-3 bg-slate-900/80 rounded-xl border border-slate-800">
+              <div class="text-[11px] text-slate-400 mb-1.5 flex items-center space-x-1">
+                <i data-lucide="camera" class="w-3.5 h-3.5 text-blue-400"></i>
+                <span>Captured Front Plate Photograph (HSRP Simulation)</span>
+              </div>
+              
+              <div id="plateVisualWrapper" class="indian-hsrp-plate my-1">
+                <div class="blue-strip">
+                  <div class="chakra"></div>
+                  <span>IND</span>
+                </div>
+                <div id="plateNumberDisplay" class="plate-number-text">MH 12 AB 1234</div>
+              </div>
+
+              <!-- Confidence & OCR Indicator -->
+              <div class="flex items-center space-x-3 mt-2 text-xs">
+                <span class="flex items-center space-x-1 text-slate-400">
+                  <span>OCR Confidence:</span>
+                  <span id="ocrConfidenceText" class="font-bold text-emerald-400">96%</span>
+                </span>
+                <span id="manualCorrectionBadge" class="hidden px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-semibold border border-amber-500/30">
+                  Manual Correction Logged
+                </span>
+              </div>
+            </div>
+
+            <!-- OCR Extraction & Human Verification Input Form -->
+            <div class="mt-4 space-y-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-300 mb-1">
+                  Registration Number (Attendant Verification):
+                </label>
+                <div class="flex space-x-2">
+                  <input type="text" id="inputEntryPlate" placeholder="e.g. MH 12 AB 1234" value="MH12AB1234"
+                    class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono uppercase focus:border-blue-500 focus:outline-none">
+                  <button type="button" id="btnVerifyPlate" class="px-3 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-lg flex items-center space-x-1 shadow-md shadow-blue-600/30">
+                    <i data-lucide="search" class="w-3.5 h-3.5"></i>
+                    <span>Check VAHAN</span>
+                  </button>
+                  <button type="button" id="btnOpenTokenModal" class="px-2.5 py-2 bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-emerald-500/30 text-xs font-semibold rounded-lg flex items-center space-x-1" title="Configure Masters India Bearer Token">
+                    <i data-lucide="key" class="w-3.5 h-3.5"></i>
+                    <span>Set Token</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Masters India VAHAN Status Card -->
+              <div id="mParivahanCard" class="p-3 bg-slate-900/90 rounded-xl border border-slate-800 text-xs space-y-2">
+                
+                <!-- Live VAHAN Existence Status Banner -->
+                <div id="vahanStatusBanner" class="p-2 rounded-lg text-xs font-semibold flex items-center justify-between bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                  <div class="flex items-center space-x-1.5">
+                    <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400"></i>
+                    <span id="vahanStatusText">VAHAN VERIFIED: Vehicle Exists in National Registry</span>
+                  </div>
+                  <span class="text-[10px] font-mono text-slate-400">api-platform.mastersindia.co</span>
+                </div>
+
+                <!-- Editable Driver & Vehicle Identity Fields -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                  <div>
+                    <label class="block text-[11px] text-slate-400 font-semibold mb-0.5">Driver Mobile (for SMS alerts):</label>
+                    <input type="tel" id="inputDriverPhone" placeholder="+91 98XXXXXXXX" value="+91 98230 12345"
+                      class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:border-blue-500 focus:outline-none">
+                  </div>
+                  <div>
+                    <label class="block text-[11px] text-slate-400 font-semibold mb-0.5">Registered Owner Name:</label>
+                    <input type="text" id="inputOwnerName" placeholder="Driver / Owner Name" value="Sanket Sondkar"
+                      class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:border-blue-500 focus:outline-none">
+                  </div>
+                  <div>
+                    <label class="block text-[11px] text-slate-400 font-semibold mb-0.5">Vehicle Make &amp; Model:</label>
+                    <input type="text" id="inputVehicleModel" placeholder="e.g. Hyundai Creta / Activa" value="Hyundai Creta"
+                      class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:border-blue-500 focus:outline-none">
+                  </div>
+                  <div class="flex flex-col justify-end">
+                    <div class="text-[11px] text-slate-400 flex items-center justify-between pb-1">
+                      <span>RC Status: <span id="rtoRcStatus" class="text-emerald-400 font-medium">ACTIVE</span></span>
+                      <span id="rtoFineStatus" class="text-emerald-400 font-medium">Fine: ₹0</span>
+                    </div>
+                    <span id="rtoCategoryBadge" class="px-2 py-1 bg-blue-500/20 text-blue-300 font-semibold rounded text-[10px] text-center">
+                      4-Wheeler (Car)
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Ban Alert Box (Shown if banned) -->
+                <div id="banAlertBox" class="hidden mt-2 p-2 bg-rose-900/40 border border-rose-500/50 rounded-lg text-rose-300 text-xs flex items-start space-x-2">
+                  <i data-lucide="ban" class="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5"></i>
+                  <div>
+                    <span class="font-bold">VEHICLE IS BANNED:</span> Entry prohibited due to past duration violation (&gt;180m) or unpaid dues.
+                  </div>
+                </div>
+
+                <!-- Non-Existent Fake Plate Alert Box -->
+                <div id="vahanNotFoundAlertBox" class="hidden mt-2 p-2.5 bg-rose-950/60 border border-rose-500 rounded-lg text-rose-200 text-xs space-y-1">
+                  <div class="font-bold flex items-center space-x-1.5 text-rose-300">
+                    <i data-lucide="alert-octagon" class="w-4 h-4 text-rose-400"></i>
+                    <span>VEHICLE DOES NOT EXIST ON VAHAN!</span>
+                  </div>
+                  <p class="text-[11px] text-rose-300">
+                    Registration plate was not found on the Masters India VAHAN API platform (<span class="font-mono">https://api-platform.mastersindia.co/api/v2/sbt/VAHAN/</span>). Possible counterfeit or unregistered vehicle.
+                  </p>
+                  <label class="flex items-center space-x-2 mt-1 cursor-pointer pt-1 border-t border-rose-800">
+                    <input type="checkbox" id="chkOverrideVahan" class="rounded bg-slate-900 border-rose-600 text-rose-600 focus:ring-0">
+                    <span class="text-[10px] text-rose-200 font-semibold">Supervisor Exemption: Allow Entry for Unverified Vehicle</span>
+                  </label>
+                </div>
+
+              </div>
+
+              <!-- Slot Allocation Selector -->
+              <div class="grid grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-300 mb-1">Vehicle Category:</label>
+                  <select id="selectVehicleCategory" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none">
+                    <option value="4W">Four-Wheeler (Zone B)</option>
+                    <option value="2W">Two-Wheeler (Zone A)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-semibold text-slate-300 mb-1">Slot Assignment:</label>
+                  <select id="selectSlotAssignment" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none font-mono">
+                    <option value="">Auto-Assign Best Slot</option>
+                  </select>
+                </div>
+              </div>
+
+            </div>
+          </div>
+
+          <!-- Confirm Entry Action Button -->
+          <div class="pt-4 mt-4 border-t border-slate-800">
+            <button type="button" id="btnConfirmEntry" class="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm rounded-xl shadow-lg shadow-blue-600/30 flex items-center justify-center space-x-2 transition">
+              <i data-lucide="arrow-down-right" class="w-4 h-4"></i>
+              <span>Confirm Entry &amp; Send Welcome SMS</span>
+            </button>
+          </div>
+
+        </div>
+
+        <!-- STEP 5 & 6: VEHICLE EXIT & TARIFF CALCULATION TERMINAL -->
+        <div class="glass-panel rounded-2xl p-5 border border-slate-800 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between pb-3 border-b border-slate-800">
+              <div class="flex items-center space-x-2">
+                <span class="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-bold text-xs">2</span>
+                <div>
+                  <h3 class="text-base font-bold text-white">Vehicle Exit &amp; Billing</h3>
+                  <p class="text-xs text-slate-400">Capture rear plate, calculate tariff &amp; dispatch payment link</p>
+                </div>
+              </div>
+              <span class="px-2 py-0.5 bg-emerald-500/20 text-emerald-400 rounded-md text-[11px] font-semibold">Rear Camera</span>
+            </div>
+
+            <!-- Active Sessions Quick Picker -->
+            <div class="mt-4">
+              <label class="block text-xs font-semibold text-slate-300 mb-1">Select Departing Vehicle:</label>
+              <select id="selectExitSession" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 font-mono focus:outline-none">
+                <option value="">-- Choose active session or enter plate below --</option>
+              </select>
+            </div>
+
+            <!-- Rear Plate Photograph Preview -->
+            <div class="mt-3 flex flex-col items-center justify-center p-3 bg-slate-900/80 rounded-xl border border-slate-800">
+              <div class="text-[11px] text-slate-400 mb-1.5 flex items-center space-x-1">
+                <i data-lucide="camera" class="w-3.5 h-3.5 text-emerald-400"></i>
+                <span>Captured Rear Plate Photograph (Exit Verification)</span>
+              </div>
+              <div class="indian-hsrp-plate my-1">
+                <div class="blue-strip">
+                  <div class="chakra"></div>
+                  <span>IND</span>
+                </div>
+                <div id="exitPlateDisplay" class="plate-number-text">-- SELECT --</div>
+              </div>
+              <div class="text-[10px] text-slate-400 mt-1">Verified against entry timestamp &amp; slot record</div>
+            </div>
+
+            <!-- Real-time Bill Computation Breakdown Card -->
+            <div id="billBreakdownCard" class="mt-4 p-3 bg-slate-900/90 rounded-xl border border-slate-800 text-xs space-y-2">
+              <div class="flex items-center justify-between border-b border-slate-800 pb-2">
+                <span class="font-bold text-slate-200">Tariff Slab Calculation:</span>
+                <span id="billTierLabel" class="font-semibold text-blue-400">--</span>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2 text-slate-400 text-[11px]">
+                <div>Duration Parked: <span id="billDuration" class="text-white font-mono font-medium">0m 0s</span></div>
+                <div>Slot Released: <span id="billSlot" class="text-white font-mono font-medium">--</span></div>
+                <div>Base Parking Fee: <span id="billBaseFee" class="text-white font-medium">₹0</span></div>
+                <div>Pending Fine Added: <span id="billFineFee" class="text-amber-400 font-medium">₹0</span></div>
+              </div>
+
+              <!-- Revenue Split Notice -->
+              <div class="pt-2 border-t border-slate-800 flex items-center justify-between text-[11px]">
+                <div class="text-slate-400">
+                  Agency Fee (10%): <span id="billAgencyShare" class="text-amber-400 font-medium">₹0</span>
+                </div>
+                <div class="text-slate-400">
+                  College Fee (90%): <span id="billFacilityShare" class="text-emerald-400 font-medium">₹0</span>
+                </div>
+              </div>
+
+              <div class="pt-2 border-t border-slate-800 flex items-center justify-between">
+                <span class="font-bold text-slate-200 text-sm">Total Charge Due:</span>
+                <span id="billTotalAmount" class="font-bold text-lg text-emerald-400">₹0</span>
+              </div>
+
+              <!-- 180 min Ban Warning -->
+              <div id="over180BanNotice" class="hidden p-2 bg-rose-900/30 border border-rose-500/40 rounded-lg text-rose-300 text-[11px] flex items-center space-x-1.5">
+                <i data-lucide="alert-octagon" class="w-4 h-4 text-rose-400 flex-shrink-0"></i>
+                <span>Vehicle exceeded 180 minutes. A 10-day parking ban will be applied upon exit.</span>
+              </div>
+            </div>
+
+          </div>
+
+          <!-- Confirm Exit Action Button -->
+          <div class="pt-4 mt-4 border-t border-slate-800">
+            <button type="button" id="btnConfirmExit" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm rounded-xl shadow-lg shadow-emerald-600/30 flex items-center justify-center space-x-2 transition">
+              <i data-lucide="send" class="w-4 h-4"></i>
+              <span>Record Exit &amp; Send SMS Payment Link</span>
+            </button>
+          </div>
+
+        </div>
+
+      </div>
+
+    </div>
+
+    <!-- TAB: API GATEWAYS & INTEGRATIONS (VAHAN / SMS / RAZORPAY) -->
+    <div id="tab-gateways" class="tab-content hidden space-y-6">
+      
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+        <div>
+          <h2 class="text-base font-bold text-white flex items-center space-x-2">
+            <i data-lucide="plug-zap" class="w-5 h-5 text-emerald-400"></i>
+            <span>External API Integrations &amp; Gateway Credentials</span>
+          </h2>
+          <p class="text-xs text-slate-400">Official Masters India VAHAN search, DLT-compliant Indian SMS gateways &amp; Razorpay payment processor</p>
+        </div>
+
+        <button id="btnSaveAllGateways" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md shadow-emerald-600/30 flex items-center space-x-1.5 transition">
+          <i data-lucide="save" class="w-4 h-4"></i>
+          <span>Save Gateway Configurations</span>
+        </button>
+      </div>
+
+      <!-- 3 Columns for the 3 Gateways -->
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+        <!-- GATEWAY 1: MASTERS INDIA VAHAN API -->
+        <div class="glass-panel p-5 rounded-2xl border border-slate-800 flex flex-col justify-between space-y-4">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+              <div class="flex items-center space-x-2">
+                <i data-lucide="shield-check" class="w-4 h-4 text-blue-400"></i>
+                <h3 class="text-sm font-bold text-white">Masters India VAHAN API</h3>
+              </div>
+              <span class="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 text-[10px] font-mono font-bold">RC SEARCH</span>
+            </div>
+
+            <p class="text-xs text-slate-400">
+              Official Indian vehicle registry endpoint to detect whether vehicle exists, owner details, class &amp; fitness status.
+            </p>
+
+            <div class="space-y-2 text-xs">
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">API Endpoint URL:</label>
+                <input type="text" id="cfgVahanEndpoint" value="https://api-platform.mastersindia.co/api/v2/sbt/VAHAN/"
+                  class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-blue-300 focus:outline-none">
+              </div>
+
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">Bearer Token / API Key:</label>
+                <input type="password" id="cfgVahanApiKey" placeholder="Enter Masters India Bearer Token"
+                  class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:outline-none">
+              </div>
+
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">Client ID (Optional):</label>
+                <input type="text" id="cfgVahanClientId" placeholder="client_id_..."
+                  class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:outline-none">
+              </div>
+
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">Execution Mode:</label>
+                <select id="cfgVahanMode" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none">
+                  <option value="auto">Auto (Live request with sandbox fallback)</option>
+                  <option value="live">Live Only (Requires valid Masters India token)</option>
+                  <option value="mock">Sandbox Simulation Only</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Interactive VAHAN Test Tool -->
+            <div class="pt-3 border-t border-slate-800 space-y-2">
+              <label class="block text-xs font-bold text-blue-400">Live VAHAN API Tester:</label>
+              <div class="flex space-x-2">
+                <input type="text" id="testVahanPlateInput" placeholder="MH12AB1234 or FAKE99XX0000" value="MH12AB1234"
+                  class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono uppercase text-white focus:outline-none">
+                <button type="button" id="btnTestVahanLookup" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-lg transition">
+                  Test Lookup
+                </button>
+              </div>
+
+              <div id="vahanTestOutputBox" class="p-2.5 bg-slate-900 rounded-lg border border-slate-800 text-[10px] font-mono max-h-36 overflow-y-auto hidden">
+                <!-- Response rendered dynamically -->
+              </div>
+            </div>
+
+          </div>
+        </div>
+
+        <!-- GATEWAY 2: INDIAN DLT SMS GATEWAY -->
+        <div class="glass-panel p-5 rounded-2xl border border-slate-800 flex flex-col justify-between space-y-4">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+              <div class="flex items-center space-x-2">
+                <i data-lucide="message-square" class="w-4 h-4 text-emerald-400"></i>
+                <h3 class="text-sm font-bold text-white">Indian DLT SMS Gateway</h3>
+              </div>
+              <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-mono font-bold">TRAI DLT</span>
+            </div>
+
+            <p class="text-xs text-slate-400">
+              Dispatches entry welcome receipts, 5-minute parking deadline reminders &amp; digital payment links.
+            </p>
+
+            <div class="space-y-2 text-xs">
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">SMS Provider:</label>
+                <select id="cfgSmsProvider" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none">
+                  <option value="mock">Mock Sandbox (In-App Virtual Smartphone)</option>
+                  <option value="fast2sms">Fast2SMS (Quick DLT Bulk V2 API)</option>
+                  <option value="msg91">MSG91 (Flow API)</option>
+                  <option value="webhook">Custom DLT Webhook</option>
+                </select>
+              </div>
+
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">API Key / Authkey:</label>
+                <input type="password" id="cfgSmsApiKey" placeholder="Enter SMS Provider API Key"
+                  class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:outline-none">
+              </div>
+
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">DLT Sender ID (6-chars):</label>
+                <input type="text" id="cfgSmsSenderId" value="PARKNG" maxlength="6"
+                  class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs uppercase text-slate-200 focus:outline-none">
+              </div>
+            </div>
+
+            <!-- Interactive SMS Test Tool -->
+            <div class="pt-3 border-t border-slate-800 space-y-2">
+              <label class="block text-xs font-bold text-emerald-400">Live SMS Dispatch Tester:</label>
+              <div class="flex space-x-2">
+                <input type="text" id="testSmsPhoneInput" placeholder="+91 98230 12345" value="+91 98230 12345"
+                  class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none">
+                <button type="button" id="btnTestSendSms" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-lg transition">
+                  Send Test SMS
+                </button>
+              </div>
+
+              <div id="smsTestOutputBox" class="p-2.5 bg-slate-900 rounded-lg border border-slate-800 text-[10px] font-mono max-h-36 overflow-y-auto hidden">
+                <!-- Response rendered dynamically -->
+              </div>
+            </div>
+
+          </div>
+        </div>
+
+        <!-- GATEWAY 3: RAZORPAY PAYMENT GATEWAY -->
+        <div class="glass-panel p-5 rounded-2xl border border-slate-800 flex flex-col justify-between space-y-4">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+              <div class="flex items-center space-x-2">
+                <i data-lucide="credit-card" class="w-4 h-4 text-purple-400"></i>
+                <h3 class="text-sm font-bold text-white">Razorpay Payment Gateway</h3>
+              </div>
+              <span class="px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 text-[10px] font-mono font-bold">UPI / CARDS</span>
+            </div>
+
+            <p class="text-xs text-slate-400">
+              Generates UPI QR codes, creates online payment links, and verifies authenticated HMAC SHA256 webhooks.
+            </p>
+
+            <div class="space-y-2 text-xs">
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">Razorpay Key ID:</label>
+                <input type="text" id="cfgRazorpayKeyId" placeholder="e.g. rzp_test_..."
+                  class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-purple-300 focus:outline-none">
+              </div>
+
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">Razorpay Key Secret:</label>
+                <input type="password" id="cfgRazorpayKeySecret" placeholder="Enter Razorpay Key Secret"
+                  class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:outline-none">
+              </div>
+
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">Gateway Mode:</label>
+                <select id="cfgRazorpayMode" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none">
+                  <option value="test">Test Mode (Sandbox Checkout &amp; Verified Callbacks)</option>
+                  <option value="live">Live Mode (Production Razorpay Keys)</option>
+                </select>
+              </div>
+
+              <div>
+                <label class="block text-slate-300 font-semibold mb-1">Webhook Callback URL:</label>
+                <input type="text" readonly value="http://localhost:3000/api/payments/callback"
+                  class="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1 text-[11px] font-mono text-slate-400 select-all">
+              </div>
+            </div>
+
+            <!-- Interactive Razorpay Test Tool -->
+            <div class="pt-3 border-t border-slate-800 space-y-2">
+              <label class="block text-xs font-bold text-purple-400">Razorpay Orders Tester:</label>
+              <div class="flex space-x-2">
+                <button type="button" id="btnTestRazorpayOrder" class="w-full py-1.5 bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs rounded-lg transition">
+                  Create Razorpay Test Order (₹100)
+                </button>
+              </div>
+
+              <div id="razorpayTestOutputBox" class="p-2.5 bg-slate-900 rounded-lg border border-slate-800 text-[10px] font-mono max-h-36 overflow-y-auto hidden">
+                <!-- Response rendered dynamically -->
+              </div>
+            </div>
+
+          </div>
+        </div>
+
+      </div>
+
+    </div>
+
+    <!-- TAB 2: LIVE PARKING GRID (2W & 4W BAYS) -->
+    <div id="tab-slots" class="tab-content hidden space-y-6">
+      
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-800">
+        <div>
+          <h2 class="text-base font-bold text-white flex items-center space-x-2">
+            <i data-lucide="layout-grid" class="w-5 h-5 text-blue-400"></i>
+            <span>Interactive Parking Bay Floorplan</span>
+          </h2>
+          <p class="text-xs text-slate-400">Live IoT occupancy detection, ultrasonic telemetry &amp; sensor overrides</p>
+        </div>
+
+        <!-- Legend -->
+        <div class="flex items-center space-x-4 text-xs">
+          <div class="flex items-center space-x-1.5">
+            <span class="w-3 h-3 rounded-full bg-emerald-500/30 border border-emerald-500"></span>
+            <span class="text-slate-300">Vacant</span>
+          </div>
+          <div class="flex items-center space-x-1.5">
+            <span class="w-3 h-3 rounded-full bg-rose-500/40 border border-rose-500"></span>
+            <span class="text-slate-300">Occupied</span>
+          </div>
+          <div class="flex items-center space-x-1.5">
+            <span class="w-3 h-3 rounded-full bg-amber-500/40 border border-amber-500"></span>
+            <span class="text-slate-300">5-Min Warning</span>
+          </div>
+          <div class="flex items-center space-x-1.5">
+            <span class="w-3 h-3 rounded-full bg-purple-500/40 border border-purple-500"></span>
+            <span class="text-slate-300">Awaiting Pay</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Zone A: Two-Wheelers -->
+      <div class="glass-panel p-4 rounded-xl border border-slate-800">
+        <div class="flex items-center justify-between mb-3">
+          <div class="flex items-center space-x-2">
+            <i data-lucide="bike" class="w-4 h-4 text-blue-400"></i>
+            <h3 class="text-sm font-bold text-white">Zone A: Dedicated Two-Wheeler Bays (Slots 2W-01 to 2W-12)</h3>
+          </div>
+          <span class="text-xs text-slate-400" id="zoneAStats">--</span>
+        </div>
+        <div id="gridZoneA" class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+
+      <!-- Zone B: Four-Wheelers -->
+      <div class="glass-panel p-4 rounded-xl border border-slate-800">
+        <div class="flex items-center justify-between mb-3">
+          <div class="flex items-center space-x-2">
+            <i data-lucide="car" class="w-4 h-4 text-indigo-400"></i>
+            <h3 class="text-sm font-bold text-white">Zone B: Dedicated Four-Wheeler Bays (Slots 4W-01 to 4W-16)</h3>
+          </div>
+          <span class="text-xs text-slate-400" id="zoneBStats">--</span>
+        </div>
+        <div id="gridZoneB" class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-3">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+
+    </div>
+
+    <!-- TAB 3: ACTIVE SESSIONS LIST -->
+    <div id="tab-active-sessions" class="tab-content hidden space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-base font-bold text-white">Active Parking Sessions</h2>
+          <p class="text-xs text-slate-400">Live duration timers and real-time billing accrual</p>
+        </div>
+        <button id="refreshSessionsBtn" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-xs font-semibold rounded-lg border border-slate-700 flex items-center space-x-1">
+          <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      <div class="glass-panel rounded-xl border border-slate-800 overflow-hidden">
+        <table class="w-full text-left text-xs">
+          <thead class="bg-slate-900 border-b border-slate-800 text-slate-400 font-semibold">
+            <tr>
+              <th class="p-3">Session ID</th>
+              <th class="p-3">Vehicle Plate</th>
+              <th class="p-3">Bay Slot</th>
+              <th class="p-3">Type</th>
+              <th class="p-3">Owner Contact</th>
+              <th class="p-3">Entry Time</th>
+              <th class="p-3">Live Duration</th>
+              <th class="p-3">Current Slab</th>
+              <th class="p-3">Est. Amount</th>
+              <th class="p-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="activeSessionsTableBody" class="divide-y divide-slate-800">
+            <!-- Rendered dynamically -->
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TAB 4: EXCEPTIONS, BANS & 11:59 PM TOWING -->
+    <div id="tab-exceptions" class="tab-content hidden space-y-6">
+      
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+        <div>
+          <h2 class="text-base font-bold text-white flex items-center space-x-2">
+            <i data-lucide="alert-triangle" class="w-5 h-5 text-amber-400"></i>
+            <span>Exceptions, Parking Bans &amp; End-of-Day Sweep</span>
+          </h2>
+          <p class="text-xs text-slate-400">Handle unpaid departures, late fees (₹100/day), 10-day bans &amp; towing enforcement</p>
+        </div>
+
+        <div class="flex items-center space-x-2">
+          <!-- ₹100/Day Fine Button -->
+          <button id="btnApplyDailyFine" class="px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/40 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition">
+            <i data-lucide="plus-circle" class="w-3.5 h-3.5"></i>
+            <span>Apply ₹100/Day Late Fine</span>
+          </button>
+
+          <!-- 11:59 PM Sweep Button -->
+          <button id="btnRun1159Sweep" class="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-md shadow-rose-600/30 transition">
+            <i data-lucide="truck" class="w-3.5 h-3.5"></i>
+            <span>Execute 11:59 PM Clearance</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Exception Sections Grid -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+
+        <!-- Unpaid & Overdue Departures -->
+        <div class="glass-panel p-4 rounded-xl border border-slate-800 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+              <h3 class="text-sm font-bold text-white flex items-center space-x-1.5">
+                <i data-lucide="credit-card" class="w-4 h-4 text-rose-400"></i>
+                <span>Unpaid &amp; Overdue Sessions (Awaiting Payment)</span>
+              </h3>
+              <span id="unpaidCountBadge" class="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 text-xs font-bold">0</span>
+            </div>
+            <div id="unpaidSessionsList" class="mt-3 space-y-2 max-h-72 overflow-y-auto">
+              <!-- Rendered dynamically -->
+            </div>
+          </div>
+        </div>
+
+        <!-- Banned Vehicles & 10-Day Penalty Enforcement -->
+        <div class="glass-panel p-4 rounded-xl border border-slate-800 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+              <h3 class="text-sm font-bold text-white flex items-center space-x-1.5">
+                <i data-lucide="ban" class="w-4 h-4 text-rose-400"></i>
+                <span>Active 10-Day Parking Bans</span>
+              </h3>
+              <span id="bannedCountBadge" class="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 text-xs font-bold">0</span>
+            </div>
+            <div id="bannedVehiclesList" class="mt-3 space-y-2 max-h-72 overflow-y-auto">
+              <!-- Rendered dynamically -->
+            </div>
+          </div>
+        </div>
+
+        <!-- Missing Exit Queue (>4 hrs without exit record) -->
+        <div class="glass-panel p-4 rounded-xl border border-slate-800">
+          <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+            <h3 class="text-sm font-bold text-white flex items-center space-x-1.5">
+              <i data-lucide="clock-alert" class="w-4 h-4 text-amber-400"></i>
+              <span>Missing Exit Records (>4 Hours Parked)</span>
+            </h3>
+            <span id="missingExitBadge" class="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-xs font-bold">0</span>
+          </div>
+          <div id="missingExitList" class="mt-3 space-y-2 max-h-60 overflow-y-auto">
+            <!-- Rendered dynamically -->
+          </div>
+        </div>
+
+        <!-- Towed Vehicles (11:59 PM Sweep & Enforcement) -->
+        <div class="glass-panel p-4 rounded-xl border border-slate-800">
+          <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+            <h3 class="text-sm font-bold text-white flex items-center space-x-1.5">
+              <i data-lucide="truck" class="w-4 h-4 text-purple-400"></i>
+              <span>Towed Vehicles (Impounded)</span>
+            </h3>
+            <span id="towedCountBadge" class="px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 text-xs font-bold">0</span>
+          </div>
+          <div id="towedVehiclesList" class="mt-3 space-y-2 max-h-60 overflow-y-auto">
+            <!-- Rendered dynamically -->
+          </div>
+        </div>
+
+      </div>
+
+    </div>
+
+    <!-- TAB 5: TARIFF CONFIGURATION & AUTOMATED BOUNDARY TESTS -->
+    <div id="tab-tariff" class="tab-content hidden space-y-6">
+      
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+        <div>
+          <h2 class="text-base font-bold text-white flex items-center space-x-2">
+            <i data-lucide="calculator" class="w-5 h-5 text-indigo-400"></i>
+            <span>Tariff Rules &amp; Boundary Tests (Section 8 Verification)</span>
+          </h2>
+          <p class="text-xs text-slate-400">Automated verification for 14:59, 15:00, 60:00, 90:00, 180:00, and 10-day ban rules</p>
+        </div>
+
+        <button id="btnRunBoundaryTests" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-md shadow-indigo-600/30 transition">
+          <i data-lucide="play" class="w-4 h-4"></i>
+          <span>Run Automated Boundary Tests</span>
+        </button>
+      </div>
+
+      <!-- Configured Tariff Slabs Table -->
+      <div class="glass-panel p-5 rounded-2xl border border-slate-800">
+        <h3 class="text-sm font-bold text-white mb-2">Supplied Tariff Policy Table</h3>
+        <table class="w-full text-left text-xs">
+          <thead class="bg-slate-900 border-b border-slate-800 text-slate-400">
+            <tr>
+              <th class="p-2.5">Duration Slab</th>
+              <th class="p-2.5">Basic Parking Charge</th>
+              <th class="p-2.5">If Pending Fine</th>
+              <th class="p-2.5">Parking Ban Consequence</th>
+              <th class="p-2.5">Agency Fee Share (10%)</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-800 text-slate-300">
+            <tr>
+              <td class="p-2.5 font-medium">&lt; 15 minutes</td>
+              <td class="p-2.5 text-emerald-400 font-bold">Nil (₹0)</td>
+              <td class="p-2.5 text-amber-400 font-semibold">₹50</td>
+              <td class="p-2.5 text-slate-400">None</td>
+              <td class="p-2.5 font-mono">₹0 (or ₹5)</td>
+            </tr>
+            <tr>
+              <td class="p-2.5 font-medium">Up to 60 minutes</td>
+              <td class="p-2.5 font-bold">₹100</td>
+              <td class="p-2.5 text-amber-400 font-semibold">₹200</td>
+              <td class="p-2.5 text-slate-400">None</td>
+              <td class="p-2.5 font-mono">₹10</td>
+            </tr>
+            <tr>
+              <td class="p-2.5 font-medium">Up to 90 minutes</td>
+              <td class="p-2.5 font-bold">₹250</td>
+              <td class="p-2.5 text-amber-400 font-semibold">₹500</td>
+              <td class="p-2.5 text-slate-400">None</td>
+              <td class="p-2.5 font-mono">₹25</td>
+            </tr>
+            <tr>
+              <td class="p-2.5 font-medium">Up to 180 minutes</td>
+              <td class="p-2.5 font-bold">₹500</td>
+              <td class="p-2.5 text-amber-400 font-semibold">₹1,000</td>
+              <td class="p-2.5 text-slate-400">None</td>
+              <td class="p-2.5 font-mono">₹50</td>
+            </tr>
+            <tr class="bg-rose-950/20">
+              <td class="p-2.5 font-medium text-rose-300">&gt; 180 minutes</td>
+              <td class="p-2.5 font-bold text-rose-400">₹1,000</td>
+              <td class="p-2.5 text-rose-400 font-bold">₹2,000</td>
+              <td class="p-2.5 text-rose-300 font-bold flex items-center space-x-1">
+                <i data-lucide="ban" class="w-3.5 h-3.5"></i>
+                <span>Mandatory 10-day ban</span>
+              </td>
+              <td class="p-2.5 font-mono">₹100</td>
+            </tr>
+          </tbody>
+        </table>
+        
+        <div class="mt-3 text-xs text-slate-400 space-y-1">
+          <p>• <strong>5-Minute Reminder Policy:</strong> Notification triggered exactly 5 minutes before tier expiration to prevent unintended slab upgrade.</p>
+          <p>• <strong>Late Payment Policy:</strong> ₹100 per day fine for departed vehicles with unpaid sessions.</p>
+          <p>• <strong>Agency Revenue Split:</strong> 10% of basic parking charge credited to Parking Personnel Agency.</p>
+        </div>
+      </div>
+
+      <!-- Boundary Test Results Display -->
+      <div id="boundaryTestResultsCard" class="glass-panel p-5 rounded-2xl border border-slate-800 hidden">
+        <div class="flex items-center justify-between pb-3 border-b border-slate-800">
+          <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+            <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400"></i>
+            <span>Automated Boundary Verification Results</span>
+          </h3>
+          <span id="testSummaryStatus" class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+            ALL TESTS PASSING
+          </span>
+        </div>
+
+        <div class="mt-4 overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-900 text-slate-400">
+              <tr>
+                <th class="p-2">Boundary Test Case</th>
+                <th class="p-2">Duration</th>
+                <th class="p-2">Calculated</th>
+                <th class="p-2">Expected</th>
+                <th class="p-2">Tier Match</th>
+                <th class="p-2">Ban Status</th>
+                <th class="p-2 text-right">Result</th>
+              </tr>
+            </thead>
+            <tbody id="boundaryTestTableBody" class="divide-y divide-slate-800">
+              <!-- Rendered by test runner -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- TAB 6: IOT / HARDWARE LAYER (ESP32 SIMULATION) -->
+    <div id="tab-iot" class="tab-content hidden space-y-6">
+      
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+        <div>
+          <h2 class="text-base font-bold text-white flex items-center space-x-2">
+            <i data-lucide="cpu" class="w-5 h-5 text-emerald-400"></i>
+            <span>IoT Hardware Sensor Layer (ESP32 + MQTT Simulation)</span>
+          </h2>
+          <p class="text-xs text-slate-400">Live ultrasonic distance telemetry, MQTT broker topic monitor &amp; manual override</p>
+        </div>
+
+        <div class="flex items-center space-x-3 text-xs">
+          <span class="px-2.5 py-1 bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-lg font-mono">
+            MQTT Broker: online (localhost:1883)
+          </span>
+        </div>
+      </div>
+
+      <!-- ESP32 Nodes Grid -->
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        
+        <div class="glass-panel p-4 rounded-xl border border-slate-800 space-y-3">
+          <div class="flex items-center justify-between">
+            <div class="font-bold text-sm text-white">ESP32-NODE-2W-HUB</div>
+            <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 text-[10px] font-mono">UPTIME: 99.9%</span>
+          </div>
+          <div class="text-xs text-slate-400 space-y-1">
+            <div>Target: Two-Wheeler Bays (2W-01 to 2W-12)</div>
+            <div>Protocol: MQTT over TLS (ESP-IDF v5.1)</div>
+            <div>Sensors: 12x Ultrasonic Rangefinders</div>
+          </div>
+          <div class="p-2 bg-slate-900 rounded font-mono text-[10px] text-blue-300">
+            Topic: parking/zoneA/telemetry<br>
+            Payload: {"zone":"A","activeSensors":12,"healthy":true}
+          </div>
+        </div>
+
+        <div class="glass-panel p-4 rounded-xl border border-slate-800 space-y-3">
+          <div class="flex items-center justify-between">
+            <div class="font-bold text-sm text-white">ESP32-NODE-4W-HUB</div>
+            <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 text-[10px] font-mono">UPTIME: 99.8%</span>
+          </div>
+          <div class="text-xs text-slate-400 space-y-1">
+            <div>Target: Four-Wheeler Bays (4W-01 to 4W-16)</div>
+            <div>Protocol: MQTT over TLS</div>
+            <div>Sensors: 16x Optical Distance Sensors</div>
+          </div>
+          <div class="p-2 bg-slate-900 rounded font-mono text-[10px] text-indigo-300">
+            Topic: parking/zoneB/telemetry<br>
+            Payload: {"zone":"B","activeSensors":16,"healthy":true}
+          </div>
+        </div>
+
+        <div class="glass-panel p-4 rounded-xl border border-slate-800 space-y-3">
+          <div class="flex items-center justify-between">
+            <div class="font-bold text-sm text-white">RELAY-BARRIER-GATE</div>
+            <span class="px-2 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-mono">STANDBY</span>
+          </div>
+          <div class="text-xs text-slate-400 space-y-1">
+            <div>Hardware: 12V Solenoid Boom Barrier</div>
+            <div>Trigger: Payment Verified Callback</div>
+            <div>Safety: IR Loop detector active</div>
+          </div>
+          <div class="flex space-x-2 pt-1">
+            <button id="btnTestGatePulse" class="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded border border-slate-700">
+              Test Gate Pulse (5s)
+            </button>
+          </div>
+        </div>
+
+      </div>
+
+    </div>
+
+    <!-- TAB 7: SMS GATEWAY & VIRTUAL MOBILE PHONE -->
+    <div id="tab-sms" class="tab-content hidden space-y-6">
+      
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+        <div>
+          <h2 class="text-base font-bold text-white flex items-center space-x-2">
+            <i data-lucide="message-square" class="w-5 h-5 text-blue-400"></i>
+            <span>DLT-Compliant SMS Gateway &amp; Virtual Phone</span>
+          </h2>
+          <p class="text-xs text-slate-400">Dispatches welcome alerts, 5-minute reminder notices, and digital payment links</p>
+        </div>
+
+        <div class="text-xs text-slate-400">
+          Indian DLT Provider: <span class="text-emerald-400 font-semibold" id="lblCurrentSmsProvider">Fast2SMS / MSG91 / Sandbox</span>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+        <!-- Virtual Phone Display (1 Col) -->
+        <div class="flex flex-col items-center justify-center">
+          <div class="text-xs font-semibold text-slate-400 mb-2 flex items-center space-x-1">
+            <i data-lucide="smartphone" class="w-4 h-4 text-blue-400"></i>
+            <span>Customer Virtual Smartphone (Live SMS Feed)</span>
+          </div>
+
+          <div class="phone-mockup">
+            <div class="phone-notch"></div>
+            <div class="px-4 py-2 border-b border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+              <span>Messages</span>
+              <span class="text-blue-400 font-semibold font-mono" id="phoneSenderIdDisplay">PARKNG</span>
+            </div>
+            <div id="virtualPhoneScreen" class="phone-screen">
+              <div class="sms-bubble">
+                <div class="text-[10px] text-blue-400 font-semibold">PARKNG • Just Now</div>
+                <div class="mt-1 text-slate-200">Welcome to Smart Parking. System initialized. Real-time notifications will appear here.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SMS Outbox & DLT Log (2 Cols) -->
+        <div class="lg:col-span-2 glass-panel p-4 rounded-xl border border-slate-800 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+              <h3 class="text-sm font-bold text-white">DLT Dispatch Outbox Log</h3>
+              <span class="text-xs text-slate-400">Last 50 messages</span>
+            </div>
+
+            <div class="mt-3 overflow-x-auto max-h-96">
+              <table class="w-full text-left text-xs">
+                <thead class="bg-slate-900 text-slate-400">
+                  <tr>
+                    <th class="p-2">ID</th>
+                    <th class="p-2">Recipient</th>
+                    <th class="p-2">Template</th>
+                    <th class="p-2">Message Content</th>
+                    <th class="p-2">Status</th>
+                    <th class="p-2 text-right">Sent Time</th>
+                  </tr>
+                </thead>
+                <tbody id="smsTableBody" class="divide-y divide-slate-800">
+                  <!-- Populated dynamically -->
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+    </div>
+
+    <!-- TAB 8: AGENCY & FINANCIAL REPORTS -->
+    <div id="tab-reports" class="tab-content hidden space-y-6">
+      
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+        <div>
+          <h2 class="text-base font-bold text-white flex items-center space-x-2">
+            <i data-lucide="bar-chart-3" class="w-5 h-5 text-indigo-400"></i>
+            <span>Financial Reports &amp; Agency Commission (10%)</span>
+          </h2>
+          <p class="text-xs text-slate-400">Full revenue reconciliation between College Authority (90%) and Parking Agency (10%)</p>
+        </div>
+
+        <button id="btnExportData" class="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition">
+          <i data-lucide="download" class="w-4 h-4 text-blue-400"></i>
+          <span>Export Database (JSON Backup)</span>
+        </button>
+      </div>
+
+      <!-- Financial Metrics Cards -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        
+        <div class="glass-panel p-4 rounded-xl border border-slate-800">
+          <div class="text-xs text-slate-400">Total Revenue Collected</div>
+          <div id="reportTotalRevenue" class="text-2xl font-bold text-white mt-1">₹0</div>
+          <div class="text-[10px] text-emerald-400 mt-1">Verified payments</div>
+        </div>
+
+        <div class="glass-panel p-4 rounded-xl border border-slate-800">
+          <div class="text-xs text-amber-400 font-semibold">10% Agency Revenue Share</div>
+          <div id="reportAgencyShare" class="text-2xl font-bold text-amber-300 mt-1">₹0</div>
+          <div class="text-[10px] text-slate-400 mt-1">Payable to parking personnel agency</div>
+        </div>
+
+        <div class="glass-panel p-4 rounded-xl border border-slate-800">
+          <div class="text-xs text-emerald-400 font-semibold">90% College Facility Share</div>
+          <div id="reportFacilityShare" class="text-2xl font-bold text-emerald-300 mt-1">₹0</div>
+          <div class="text-[10px] text-slate-400 mt-1">Retained parking infrastructure fee</div>
+        </div>
+
+        <div class="glass-panel p-4 rounded-xl border border-slate-800">
+          <div class="text-xs text-rose-400 font-semibold">Fines &amp; Penalties Collected</div>
+          <div id="reportFinesCollected" class="text-2xl font-bold text-rose-300 mt-1">₹0</div>
+          <div class="text-[10px] text-slate-400 mt-1">Overdue &amp; missing-exit fees</div>
+        </div>
+
+      </div>
+
+      <!-- Audit Trail Section -->
+      <div class="glass-panel p-4 rounded-xl border border-slate-800">
+        <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+          <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+            <i data-lucide="file-text" class="w-4 h-4 text-slate-400"></i>
+            <span>System Audit Log (Compliance &amp; Security)</span>
+          </h3>
+          <span class="text-xs text-slate-400">Auditable timestamps and operator IDs</span>
+        </div>
+        <div class="mt-3 overflow-x-auto max-h-80">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-900 text-slate-400">
+              <tr>
+                <th class="p-2">Timestamp</th>
+                <th class="p-2">Operator</th>
+                <th class="p-2">Entity</th>
+                <th class="p-2">Action</th>
+                <th class="p-2">Old Value</th>
+                <th class="p-2">New Value</th>
+                <th class="p-2">Reason / Note</th>
+              </tr>
+            </thead>
+            <tbody id="auditTableBody" class="divide-y divide-slate-800 text-slate-300">
+              <!-- Rendered dynamically -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+    </div>
+
+  </main>
+
+  <!-- DIGITAL PAYMENT MODAL (RAZORPAY / UPI) -->
+  <div id="paymentModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+    <div class="glass-panel rounded-2xl max-w-md w-full p-6 border border-slate-700 shadow-2xl space-y-4">
+      
+      <div class="flex items-center justify-between pb-3 border-b border-slate-800">
+        <div class="flex items-center space-x-2">
+          <div class="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white font-bold">
+            <i data-lucide="credit-card" class="w-4 h-4"></i>
+          </div>
+          <div>
+            <h3 class="font-bold text-white text-base">Razorpay &amp; Digital Payments</h3>
+            <p class="text-xs text-slate-400">Payment Gateway Order &amp; Verified Callback</p>
+          </div>
+        </div>
+        <button id="closePaymentModalBtn" class="text-slate-400 hover:text-white">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <!-- Payment Summary -->
+      <div class="p-3 bg-slate-900/90 rounded-xl border border-slate-800 space-y-2 text-xs">
+        <div class="flex justify-between">
+          <span class="text-slate-400">Vehicle Registration:</span>
+          <span id="modalVehiclePlate" class="font-mono font-bold text-white">--</span>
+        </div>
+        <div class="flex justify-between">
+          <span class="text-slate-400">Parking Duration:</span>
+          <span id="modalDuration" class="font-medium text-slate-200">--</span>
+        </div>
+        <div class="flex justify-between">
+          <span class="text-slate-400">Tariff Slab:</span>
+          <span id="modalSlab" class="font-medium text-blue-400">--</span>
+        </div>
+        <div class="flex justify-between pt-2 border-t border-slate-800 text-sm">
+          <span class="font-bold text-white">Amount Due:</span>
+          <span id="modalAmountDue" class="font-bold text-emerald-400 text-base">₹0</span>
+        </div>
+      </div>
+
+      <!-- Razorpay Official Checkout Action -->
+      <div class="p-3 bg-indigo-950/40 rounded-xl border border-indigo-500/40 space-y-2">
+        <div class="text-[11px] font-bold text-indigo-300 flex items-center justify-between">
+          <span>OFFICIAL RAZORPAY GATEWAY</span>
+          <span class="px-1.5 py-0.5 rounded bg-indigo-500/20 text-[9px] font-mono">POPUP SDK</span>
+        </div>
+        <button type="button" id="btnLaunchRazorpayCheckout" class="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-indigo-600/30 flex items-center justify-center space-x-2 transition">
+          <i data-lucide="external-link" class="w-4 h-4"></i>
+          <span>Pay via Razorpay (UPI, Cards, NetBanking)</span>
+        </button>
+      </div>
+
+      <!-- Simulated UPI QR Code -->
+      <div class="flex flex-col items-center justify-center p-3 bg-white rounded-xl shadow-inner text-slate-900">
+        <div class="text-[11px] font-bold text-slate-600 mb-1">OR SCAN WITH ANY UPI APP</div>
+        <div id="upiQrCodeContainer" class="p-1.5 border-2 border-slate-900 rounded-lg">
+          <!-- SVG QR Code is generated dynamically -->
+        </div>
+        <div class="text-[10px] text-slate-500 font-mono mt-1">smartpark@okhdfcbank</div>
+        <div class="flex space-x-2 mt-1">
+          <span class="px-2 py-0.5 bg-slate-100 rounded text-[10px] font-bold text-indigo-700">GPay</span>
+          <span class="px-2 py-0.5 bg-slate-100 rounded text-[10px] font-bold text-purple-700">PhonePe</span>
+          <span class="px-2 py-0.5 bg-slate-100 rounded text-[10px] font-bold text-blue-700">Paytm</span>
+        </div>
+      </div>
+
+      <!-- Verified Payment Confirmation Section -->
+      <div class="space-y-2 pt-1">
+        <div class="text-[10px] text-slate-400 text-center">
+          Payment status changes <em>only</em> after confirmation from verified payment provider webhook.
+        </div>
+
+        <button type="button" id="btnSimulateSuccessCallback" class="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-emerald-600/30 flex items-center justify-center space-x-2 transition">
+          <i data-lucide="check-circle" class="w-4 h-4"></i>
+          <span>Simulate Verified Payment Provider Callback</span>
+        </button>
+
+        <button type="button" id="btnSimulateCashPayment" class="w-full py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs rounded-xl border border-slate-700 flex items-center justify-center space-x-2 transition">
+          <i data-lucide="banknote" class="w-4 h-4"></i>
+          <span>Attendant Cash Receipt (Offline Backup)</span>
+        </button>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- RECEIPT MODAL -->
+  <div id="receiptModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+    <div class="glass-panel rounded-2xl max-w-sm w-full p-6 border border-emerald-500/40 shadow-2xl space-y-4 text-center">
+      <div class="w-12 h-12 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 flex items-center justify-center mx-auto">
+        <i data-lucide="check" class="w-6 h-6"></i>
+      </div>
+      <h3 class="text-lg font-bold text-white">Payment Verified &amp; Completed!</h3>
+      <p class="text-xs text-slate-400">Parking session closed successfully. Slot has been freed for the next vehicle.</p>
+      
+      <div class="p-3 bg-slate-900 rounded-xl text-left text-xs font-mono space-y-1 text-slate-300 border border-slate-800">
+        <div>Plate: <span id="receiptPlate" class="text-white font-bold">--</span></div>
+        <div>Txn Ref: <span id="receiptTxnRef" class="text-emerald-400">--</span></div>
+        <div>Amount: <span id="receiptAmount" class="text-white font-bold">--</span></div>
+        <div>Slot Freed: <span id="receiptSlot" class="text-blue-400">--</span></div>
+      </div>
+
+      <button id="closeReceiptBtn" class="w-full py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl transition">
+        Done
+      </button>
+    </div>
+  </div>
+
+  <!-- QUICK MASTERS INDIA TOKEN MODAL -->
+  <div id="tokenModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+    <div class="glass-panel rounded-2xl max-w-md w-full p-6 border border-slate-700 shadow-2xl space-y-4">
+      <div class="flex items-center justify-between pb-3 border-b border-slate-800">
+        <div class="flex items-center space-x-2">
+          <div class="w-8 h-8 rounded-lg bg-emerald-600 flex items-center justify-center text-white font-bold">
+            <i data-lucide="key" class="w-4 h-4"></i>
+          </div>
+          <div>
+            <h3 class="font-bold text-white text-base">Masters India VAHAN Token</h3>
+            <p class="text-xs text-slate-400">api-platform.mastersindia.co</p>
+          </div>
+        </div>
+        <button id="closeTokenModalBtn" class="text-slate-400 hover:text-white">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <p class="text-xs text-slate-300">
+        Paste your Masters India Bearer Token below to verify real vehicles on the National VAHAN Registry:
+      </p>
+
+      <div>
+        <label class="block text-xs font-semibold text-slate-300 mb-1">Bearer Token / JWT:</label>
+        <textarea id="modalVahanTokenInput" rows="3" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 font-mono text-xs text-slate-200 focus:outline-none focus:border-emerald-500"></textarea>
+      </div>
+
+      <div>
+        <label class="block text-xs font-semibold text-slate-300 mb-1">Fast2SMS API Key (Optional for live SMS):</label>
+        <input type="password" id="modalSmsApiKeyInput" placeholder="Enter Fast2SMS API Key"
+          class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:outline-none focus:border-emerald-500">
+      </div>
+
+      <div class="pt-2 flex space-x-2">
+        <button type="button" id="btnSaveQuickTokens" class="flex-1 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-emerald-600/30 transition">
+          Save &amp; Verify Now
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- FOOTER -->
+  <footer class="bg-slate-900 border-t border-slate-800 py-3 text-center text-xs text-slate-500">
+    Smart Parking Management System • Masters India VAHAN, DLT SMS &amp; Razorpay Gateway Conformance Engine
+  </footer>
+
+  <!-- Application Logic -->
+  <script src="app.js"></script>
+</body>
+</html>

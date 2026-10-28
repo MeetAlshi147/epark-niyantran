@@ -1,0 +1,48 @@
+# Operating System files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Environment variables & local configuration
+.env
+.env.*
+!.env.example
+
+# Node dependencies & runtime logs
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json.bak
+
+# SQLite persistent data & journal files (Preserves privacy & prevents repo bloat)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Log files & diagnostics
+*.log
+logs/
+
+# Build artifacts & coverage
+dist/
+build/
+coverage/
+.nyc_output/
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# Temporary evidence captures & scratch files
+temp/
+tmp/

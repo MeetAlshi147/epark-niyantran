@@ -1,0 +1,22 @@
+{
+  "name": "smart-parking-management-system",
+  "version": "1.0.0",
+  "description": "Smart Parking Management System with Indian HSRP Plate OCR, mParivahan verification, DLT SMS, 10% agency revenue share, dynamic tariff engine, 10-day ban rules, and 11:59 PM clearance sweep.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "smart-parking",
+    "alpr",
+    "ocr",
+    "mparivahan",
+    "fastapi",
+    "nodejs",
+    "razorpay",
+    "dlt-sms"
+  ],
+  "author": "Antigravity Pair Programmer",
+  "license": "MIT"
+}
