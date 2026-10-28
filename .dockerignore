@@ -1,0 +1,10 @@
+.git
+.github
+node_modules
+.env
+.env.*
+!.env.example
+.DS_Store
+data/*.db
+data/*.db-wal
+data/*.db-shm
