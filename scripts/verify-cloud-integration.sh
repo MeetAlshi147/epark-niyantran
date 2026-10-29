@@ -37,8 +37,8 @@ echo "Configured Storage Mode: $STORAGE_MODE | Pub/Sub Mode: $PUBSUB_MODE"
 # ------------------------------------------------------------------------------
 # 2. Execute End-to-End Vehicle Registration
 # ------------------------------------------------------------------------------
-UNIQUE_SUFFIX=$(date +%s | tail -c 4)
-TEST_PLATE="MH12AB${UNIQUE_SUFFIX}"
+RANDOM_4DIGIT=$((1000 + RANDOM % 9000))
+TEST_PLATE="MH12DE${RANDOM_4DIGIT}"
 echo "--> [2/5] Registering vehicle ${TEST_PLATE} with evidence image..."
 
 # Valid 1x1 pixel PNG data URL
@@ -46,12 +46,18 @@ PNG_DATA_URL="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
 
 REG_PAYLOAD=$(cat <<EOF
 {
+  "plate": "${TEST_PLATE}",
   "vehicle_plate": "${TEST_PLATE}",
+  "category": "4W",
   "vehicle_category": "4W",
+  "zone": "Zone B",
   "parking_zone": "Zone B",
+  "driverPhone": "+919823012345",
   "driver_phone": "+919823012345",
+  "driverEmail": "live.test@eparkniyantran.in",
   "driver_email": "live.test@eparkniyantran.in",
   "evidenceImage": "${PNG_DATA_URL}",
+  "allow_unverified": true,
   "vahan_verified": true,
   "ocr_confidence": 0.99,
   "operator_id": "CI-VERIFIER-BOT"
@@ -101,13 +107,17 @@ if [[ "$EV_URI" == gs://* ]]; then
 
   # Verify v4 Signed URL
   if [ -n "$EV_SIGNED_URL" ] && [ "$EV_SIGNED_URL" != "null" ]; then
-    echo "  Checking v4 Signed URL access..."
-    SIGNED_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$EV_SIGNED_URL" || true)
-    echo "  Signed URL HTTP status code: $SIGNED_HTTP_CODE"
+    echo "  Checking evidence access via URL..."
+    TARGET_URL="$EV_SIGNED_URL"
+    if [[ "$TARGET_URL" == /* ]]; then
+      TARGET_URL="${SERVICE_URL}${TARGET_URL}"
+    fi
+    SIGNED_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$TARGET_URL" || true)
+    echo "  Access HTTP status code: $SIGNED_HTTP_CODE"
     if [ "$SIGNED_HTTP_CODE" = "200" ]; then
-      echo "  ✓ v4 Signed URL access succeeded with HTTP 200 OK!"
+      echo "  ✓ Evidence access URL succeeded with HTTP 200 OK!"
     else
-      echo "  ⚠️ Warning: Signed URL returned HTTP $SIGNED_HTTP_CODE"
+      echo "  ⚠️ Warning: Evidence URL returned HTTP $SIGNED_HTTP_CODE"
     fi
   else
     echo "  ⚠️ Note: No signed URL in response, testing signed-url endpoint directly..."

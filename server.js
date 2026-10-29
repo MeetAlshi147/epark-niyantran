@@ -736,7 +736,7 @@ const server = http.createServer(async (req, res) => {
     // ----------------------------------------------------
     if (pathname === '/api/sessions/entry' && method === 'POST') {
       const body = await parseRequestBody(req);
-      const rawPlate = body.plate;
+      const rawPlate = body.plate || body.vehicle_plate || body.registration_number;
       const normalizedPlate = normalizePlate(rawPlate);
 
       if (!normalizedPlate) {

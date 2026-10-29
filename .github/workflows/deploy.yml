@@ -109,6 +109,7 @@ jobs:
             --allow-unauthenticated
           env_vars: |
             ALLOW_EPHEMERAL_DEMO_SQLITE=true
+            GCP_PROJECT_ID=epark-niyantran-2026
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026
             ENABLE_PUBSUB=true
             PUBSUB_TOPIC_REGISTRATION=vehicle-registration-events

@@ -296,12 +296,21 @@ function initEntryWorkflow() {
     });
   }
 
-  // 2. Theme Toggle Button
+  // 2. Theme Toggle Button with Persistent State
   const themeToggleBtn = document.getElementById('themeToggleBtn');
+  const savedTheme = localStorage.getItem('epark_theme');
+  if (savedTheme === 'light') {
+    document.body.classList.add('light-theme');
+    if (themeToggleBtn) {
+      themeToggleBtn.innerHTML = '<i data-lucide="moon" class="w-4 h-4 text-indigo-400"></i>';
+    }
+  }
+
   if (themeToggleBtn) {
     themeToggleBtn.addEventListener('click', () => {
       document.body.classList.toggle('light-theme');
       const isLight = document.body.classList.contains('light-theme');
+      localStorage.setItem('epark_theme', isLight ? 'light' : 'dark');
       themeToggleBtn.innerHTML = isLight ? '<i data-lucide="moon" class="w-4 h-4 text-indigo-400"></i>' : '<i data-lucide="sun" class="w-4 h-4 text-amber-400"></i>';
       initIcons();
     });

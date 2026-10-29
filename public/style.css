@@ -235,6 +235,24 @@ body.light-theme .border-slate-700 {
   border-color: #e2e8f0 !important;
 }
 
+body.light-theme input,
+body.light-theme select {
+  background-color: #ffffff !important;
+  border-color: #cbd5e1 !important;
+  color: #0f172a !important;
+}
+
+body.light-theme .border-amber-500\/60,
+body.light-theme [class*="border-amber-500"] {
+  border-color: #f59e0b !important;
+  background: #ffffff !important;
+}
+
+body.light-theme header {
+  background-color: #ffffff !important;
+  border-color: #e2e8f0 !important;
+}
+
 /* Print styles for parking entry slip */
 @media print {
   body * {

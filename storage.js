@@ -150,10 +150,13 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
  * Generate read access URL for evidence image (signed URL in GCS, or endpoint URL locally)
  */
 async function getEvidenceReadUrl(bucketName, objectPath) {
-  if (bucketName && StorageClient && process.env.NODE_ENV !== 'test' && !bucketName.includes('local')) {
+  const targetBucket = bucketName || process.env.GCS_BUCKET_NAME;
+  const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
+
+  if (targetBucket && StorageClient && process.env.NODE_ENV !== 'test' && !targetBucket.includes('local')) {
     try {
-      const storage = new StorageClient({ projectId: process.env.GCP_PROJECT_ID });
-      const bucket = storage.bucket(bucketName);
+      const storage = new StorageClient({ projectId });
+      const bucket = storage.bucket(targetBucket);
       const file = bucket.file(objectPath);
       const [signedUrl] = await file.getSignedUrl({
         version: 'v4',
@@ -162,7 +165,7 @@ async function getEvidenceReadUrl(bucketName, objectPath) {
       });
       return { url: signedUrl, type: 'SIGNED_URL', expiresMinutes: 15 };
     } catch (e) {
-      // Fallback
+      logger.warn(`Failed to generate signed URL for gs://${targetBucket}/${objectPath}: ${e.message}`);
     }
   }
 
