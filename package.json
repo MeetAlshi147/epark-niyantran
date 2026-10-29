@@ -20,6 +20,9 @@
   "author": "Antigravity Pair Programmer",
   "license": "MIT",
   "dependencies": {
-    "pg": "^8.23.1"
+    "@google-cloud/pubsub": "^6.3.2",
+    "@google-cloud/storage": "^8.4.0",
+    "pg": "^8.23.1",
+    "tesseract.js": "^7.0.0"
   }
 }

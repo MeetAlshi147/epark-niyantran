@@ -17,7 +17,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
 # Copy application source code
-COPY server.js database.js billing.js integrations.js ocr.js logger.js security.js ./
+COPY *.js ./
 COPY migrations ./migrations
 COPY public ./public
 

@@ -33,6 +33,8 @@ const {
   isValidIndianPlate,
   formatPlateDisplay,
   processOcrCandidate,
+  recognizePlateFromImage,
+  getStateFromPlate,
   lookupMparivahan
 } = require('./ocr');
 const {
@@ -43,6 +45,33 @@ const {
   createRazorpayOrder,
   verifyRazorpaySignature
 } = require('./integrations');
+const {
+  validateImagePayload,
+  uploadVehicleEvidence,
+  getEvidenceReadUrl
+} = require('./storage');
+const {
+  recordOutboxEvent,
+  publishOutboxEvent,
+  processNotificationEvent,
+  processPendingOutboxEvents,
+  REGISTRATION_TOPIC_NAME
+} = require('./pubsub');
+const {
+  normalizeIndianMobile,
+  validateEmail,
+  maskPhoneNumber,
+  maskEmailAddress,
+  sendMobileOtp,
+  verifyMobileOtp,
+  sendEmailVerification,
+  verifyEmailCode,
+  createOrUpdateDriverContact
+} = require('./otp');
+const {
+  renderEntryEmailTemplate,
+  sendEmailConfirmation
+} = require('./email');
 
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -335,6 +364,113 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // ----------------------------------------------------
+    // API: OCR & License Plate Image Recognition
+    // ----------------------------------------------------
+    if (pathname === '/api/ocr/recognize' && method === 'POST') {
+      const body = await parseRequestBody(req);
+      const imagePayload = body.image || body.image_data || body.file;
+      const plateHint = body.plate_hint || body.plate || '';
+
+      if (!imagePayload && !plateHint) {
+        return sendJson(res, 400, { success: false, error: 'Vehicle image or plate hint is required for OCR analysis' });
+      }
+
+      try {
+        const ocrResult = await recognizePlateFromImage(imagePayload, plateHint);
+        return sendJson(res, 200, {
+          success: true,
+          ocr: ocrResult
+        });
+      } catch (ocrErr) {
+        logger.error('OCR processing error', ocrErr);
+        return sendJson(res, 500, { success: false, error: `OCR error: ${ocrErr.message}` });
+      }
+    }
+
+    // ----------------------------------------------------
+    // API: Driver Mobile OTP Dispatch & Verification
+    // ----------------------------------------------------
+    if (pathname === '/api/otp/send-mobile' && method === 'POST') {
+      const body = await parseRequestBody(req);
+      const phone = body.phone || body.mobile;
+      if (!phone) {
+        return sendJson(res, 400, { success: false, error: 'Driver mobile number is required' });
+      }
+
+      const result = await sendMobileOtp(phone);
+      const statusCode = result.success ? 200 : (result.cooldownRemaining ? 429 : 400);
+      return sendJson(res, statusCode, result);
+    }
+
+    if (pathname === '/api/otp/verify-mobile' && method === 'POST') {
+      const body = await parseRequestBody(req);
+      const { phone, otp } = body;
+      if (!phone || !otp) {
+        return sendJson(res, 400, { success: false, error: 'Both mobile number and 6-digit OTP code are required' });
+      }
+
+      const result = await verifyMobileOtp(phone, otp);
+      const statusCode = result.success ? 200 : 400;
+      return sendJson(res, statusCode, result);
+    }
+
+    // ----------------------------------------------------
+    // API: Driver Email Verification Dispatch & Validate
+    // ----------------------------------------------------
+    if (pathname === '/api/email/send-verification' && method === 'POST') {
+      const body = await parseRequestBody(req);
+      const email = body.email;
+      if (!email) {
+        return sendJson(res, 400, { success: false, error: 'Driver email address is required' });
+      }
+
+      const result = await sendEmailVerification(email);
+      const statusCode = result.success ? 200 : 400;
+      return sendJson(res, statusCode, result);
+    }
+
+    if (pathname === '/api/email/verify' && method === 'POST') {
+      const body = await parseRequestBody(req);
+      const { email, code } = body;
+      if (!email || !code) {
+        return sendJson(res, 400, { success: false, error: 'Both email address and verification code are required' });
+      }
+
+      const result = await verifyEmailCode(email, code);
+      const statusCode = result.success ? 200 : 400;
+      return sendJson(res, statusCode, result);
+    }
+
+    // ----------------------------------------------------
+    // API: Evidence Viewer
+    // ----------------------------------------------------
+    if (pathname === '/api/evidence/view' && method === 'GET') {
+      const parsedUrl = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+      const relativePath = parsedUrl.searchParams.get('path');
+      if (!relativePath) {
+        return sendJson(res, 400, { success: false, error: 'Missing evidence path' });
+      }
+
+      // Safe containment check
+      const safeDataDir = path.resolve(path.join(__dirname, 'data', 'evidence'));
+      const resolvedTarget = path.resolve(path.join(__dirname, relativePath));
+
+      if (!resolvedTarget.startsWith(safeDataDir) && !resolvedTarget.startsWith(path.resolve(path.join(__dirname, 'data')))) {
+        return sendJson(res, 403, { success: false, error: 'Access denied: Path traversal blocked' });
+      }
+
+      if (!fs.existsSync(resolvedTarget)) {
+        return sendJson(res, 404, { success: false, error: 'Evidence file not found' });
+      }
+
+      const ext = path.extname(resolvedTarget).toLowerCase();
+      const mime = ext === '.png' ? 'image/png' : (ext === '.webp' ? 'image/webp' : 'image/jpeg');
+      res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'private, max-age=300' });
+      fs.createReadStream(resolvedTarget).pipe(res);
+      return;
+    }
+
     // Test SMS Dispatch (Admin Protected to prevent arbitrary SMS abuse)
     if (pathname === '/api/sms/test' && method === 'POST') {
       const auth = verifyAdminAuth(req);
@@ -586,17 +722,24 @@ const server = http.createServer(async (req, res) => {
 
       // Check if vehicle is banned in DB
       let vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', normalizedPlate);
-      if (!vehicle) {
-        const vData = vahanCheck.data || {};
-        const assignedCategory = body.category || vData.category || '4W';
-        const assignedOwner = body.owner_name || vData.owner || 'Citizen / Driver';
-        const assignedPhone = body.phone || vData.phone || '+91 9800000000';
-        const assignedModel = body.make_model || vData.makeModel || 'Standard Vehicle';
-        const assignedColor = vData.color || 'Standard';
+      const vData = vahanCheck.data || {};
+      const assignedCategory = body.category || vData.category || '4W';
+      const assignedOwner = body.owner_name || vData.owner || 'Citizen / Driver';
+      const assignedPhone = body.phone || vData.phone || '+91 9800000000';
+      const assignedModel = body.make_model || vData.makeModel || 'Standard Vehicle';
+      const assignedColor = vData.color || 'Standard';
+      const vehicleClass = body.vehicle_class || vData.vehicleClass || (assignedCategory === '2W' ? '2W (Motorcycle/Scooter)' : 'LMV (Car/SUV)');
+      const fuelType = body.fuel_type || vData.fuelType || 'Petrol';
+      const regState = body.registration_state || vData.registrationState || getStateFromPlate(normalizedPlate);
+      const verProvider = vahanCheck.source || (vahanCheck.exists ? 'Masters India VAHAN' : 'Demo Vehicle Provider');
 
+      if (!vehicle) {
         await db.run(`
-          INSERT INTO vehicles (plate, category, owner_name, phone, make_model, color, rc_status, is_banned, ban_until, has_pending_fine, pending_fine_amount, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO vehicles (
+            plate, category, owner_name, phone, make_model, color, rc_status,
+            is_banned, ban_until, has_pending_fine, pending_fine_amount,
+            vehicle_class, fuel_type, registration_state, verification_provider, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
           normalizedPlate,
           assignedCategory,
@@ -609,6 +752,10 @@ const server = http.createServer(async (req, res) => {
           vData.banUntil || null,
           vData.hasPendingFine ? 1 : 0,
           vData.pendingFineAmount || 0,
+          vehicleClass,
+          fuelType,
+          regState,
+          verProvider,
           new Date().toISOString()
         );
         vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', normalizedPlate);
@@ -620,9 +767,16 @@ const server = http.createServer(async (req, res) => {
             SET phone = COALESCE(?, phone),
                 owner_name = COALESCE(?, owner_name),
                 make_model = COALESCE(?, make_model),
-                category = COALESCE(?, category)
+                category = COALESCE(?, category),
+                vehicle_class = COALESCE(?, vehicle_class),
+                fuel_type = COALESCE(?, fuel_type),
+                registration_state = COALESCE(?, registration_state),
+                verification_provider = COALESCE(?, verification_provider),
+                updated_at = ?
             WHERE plate = ?
-          `, body.phone || null, body.owner_name || null, body.make_model || null, body.category || null, normalizedPlate);
+          `, body.phone || null, body.owner_name || null, body.make_model || null,
+             body.category || null, vehicleClass || null, fuelType || null,
+             regState || null, verProvider || null, new Date().toISOString(), normalizedPlate);
           vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', normalizedPlate);
         }
       }
@@ -650,11 +804,58 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      // Create or update Driver Contact record
+      let driverContact = null;
+      const driverPhone = body.driverMobile || body.driver_mobile || body.phone || vehicle.phone;
+      const driverEmail = body.driverEmail || body.driver_email || body.email || null;
+      const mobileVerifiedFlag = (body.mobileVerified !== undefined ? body.mobileVerified : body.mobile_verified) ? 1 : 0;
+      const emailVerifiedFlag = (body.emailVerified !== undefined ? body.emailVerified : body.email_verified) ? 1 : 0;
+
+      if (driverPhone || driverEmail) {
+        driverContact = await createOrUpdateDriverContact({
+          phone: driverPhone,
+          email: driverEmail,
+          mobileVerified: mobileVerifiedFlag,
+          emailVerified: emailVerifiedFlag
+        });
+      }
+
       // Allocate slot atomically to prevent concurrent double-booking
       const requestedCategory = body.category || vehicle.category || '4W';
       const sessionId = 'SES-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + Math.random().toString(36).substring(2, 6).toUpperCase();
       const entryTime = body.entry_time || new Date().toISOString();
       let targetSlot = null;
+
+      // Prepare Evidence Buffer
+      let evidenceBuffer = null;
+      let mimeType = 'image/jpeg';
+      const rawImage = body.evidenceImage || body.evidence_image || body.image_data;
+      if (rawImage) {
+        if (typeof rawImage === 'string' && rawImage.startsWith('data:')) {
+          const [header, b64] = rawImage.split(',');
+          const mimeMatch = header.match(/:(.*?);/);
+          if (mimeMatch) mimeType = mimeMatch[1];
+          evidenceBuffer = Buffer.from(b64, 'base64');
+        } else if (typeof rawImage === 'string') {
+          evidenceBuffer = Buffer.from(rawImage, 'base64');
+        } else if (Buffer.isBuffer(rawImage)) {
+          evidenceBuffer = rawImage;
+        }
+      }
+
+      if (!evidenceBuffer) {
+        const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="80"><rect width="300" height="80" fill="#f3f4f6"/><text x="150" y="48" font-size="28" font-weight="bold" text-anchor="middle" fill="#111827">${normalizedPlate}</text></svg>`;
+        evidenceBuffer = Buffer.from(svgStr, 'utf8');
+        mimeType = 'image/svg+xml';
+      }
+
+      const uploadResult = await uploadVehicleEvidence({
+        sessionId,
+        plate: normalizedPlate,
+        imageBuffer: evidenceBuffer,
+        mimeType,
+        captureType: 'ENTRY_FRONT'
+      });
 
       try {
         await db.transaction(async (tx) => {
@@ -685,9 +886,70 @@ const server = http.createServer(async (req, res) => {
           }
 
           await tx.run(`
-            INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
-            VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
-          `, sessionId, normalizedPlate, candidateSlot.slot_id, requestedCategory, entryTime, DEFAULT_TARIFF.version, operatorId, new Date().toISOString());
+            INSERT INTO sessions (
+              session_id, vehicle_plate, slot_id, category, entry_time, status,
+              tariff_version, operator_entry_id, contact_id, parking_zone, parking_bay,
+              verification_status, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)
+          `,
+            sessionId,
+            normalizedPlate,
+            candidateSlot.slot_id,
+            requestedCategory,
+            entryTime,
+            DEFAULT_TARIFF.version,
+            operatorId,
+            driverContact ? driverContact.contact_id : null,
+            candidateSlot.zone,
+            candidateSlot.slot_id,
+            vahanCheck.exists ? 'VERIFIED' : 'UNVERIFIED',
+            new Date().toISOString()
+          );
+
+          // Store Evidence inside same transaction
+          const evidenceId = 'EVD-' + Date.now();
+          await tx.run(`
+            INSERT INTO evidence (
+              evidence_id, session_id, capture_type, image_data, ocr_raw, ocr_confidence,
+              manual_correction, corrected_by_operator_id, notes, gcs_bucket, gcs_object_path,
+              gcs_upload_status, timestamp
+            ) VALUES (?, ?, 'ENTRY_FRONT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+            evidenceId,
+            sessionId,
+            body.image_data || (mimeType === 'image/svg+xml' ? evidenceBuffer.toString('utf8') : null),
+            body.ocr_raw || normalizedPlate,
+            body.ocr_confidence ? parseFloat(body.ocr_confidence) : 0.95,
+            body.manual_correction ? 1 : 0,
+            body.manual_correction ? operatorId : null,
+            body.notes || 'Entry front plate verified via Masters India VAHAN',
+            uploadResult.bucket || null,
+            uploadResult.objectPath || null,
+            uploadResult.storageMode || 'STORED',
+            entryTime
+          );
+
+          // Record outbox event inside same transaction (Transactional Outbox Pattern)
+          await recordOutboxEvent(tx, {
+            eventType: 'vehicle.registration.created',
+            aggregateType: 'SESSION',
+            aggregateId: sessionId,
+            payload: {
+              event_id: 'EVT-' + Date.now(),
+              event_type: 'vehicle.registration.created',
+              session_id: sessionId,
+              registration_number: normalizedPlate,
+              vehicle_id: normalizedPlate,
+              parking_zone: candidateSlot.zone,
+              parking_bay: candidateSlot.slot_id,
+              entry_timestamp: entryTime,
+              evidence_object: uploadResult.uri || uploadResult.objectPath,
+              driver_phone: driverPhone,
+              driver_email: driverEmail,
+              driver_contact_id: driverContact ? driverContact.contact_id : null,
+              vehicle_make_model: assignedModel
+            }
+          });
 
           targetSlot = candidateSlot;
         });
@@ -698,30 +960,27 @@ const server = http.createServer(async (req, res) => {
         throw allocErr;
       }
 
-      // Store Evidence
-      const evidenceId = 'EVD-' + Date.now();
-      await db.run(`
-        INSERT INTO evidence (evidence_id, session_id, capture_type, image_data, ocr_raw, ocr_confidence, manual_correction, corrected_by_operator_id, notes, timestamp)
-        VALUES (?, ?, 'ENTRY_FRONT', ?, ?, ?, ?, ?, ?, ?)
-      `,
-        evidenceId,
-        sessionId,
-        body.image_data || 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="300" height="80"><rect width="300" height="80" fill="%23f3f4f6"/><text x="150" y="48" font-size="28" font-weight="bold" text-anchor="middle" fill="%23111827">' + normalizedPlate + '</text></svg>',
-        body.ocr_raw || normalizedPlate,
-        body.ocr_confidence || 0.95,
-        body.manual_correction ? 1 : 0,
-        body.manual_correction ? operatorId : null,
-        body.notes || 'Entry front plate verified via Masters India VAHAN',
-        entryTime
+      // Audit log
+      await recordAudit('SESSION', sessionId, 'ENTRY_RECORDED', operatorId, null, {
+        plate: normalizedPlate,
+        slot: targetSlot.slot_id,
+        vahanVerified: vahanCheck.exists,
+        contactId: driverContact ? driverContact.contact_id : null
+      }, 'Vehicle entry logged');
+
+      // Publish event via Pub/Sub outbox engine & trigger notification worker
+      const outboxRecord = await db.get(
+        'SELECT * FROM outbox_events WHERE aggregate_id = ? ORDER BY created_at DESC LIMIT 1',
+        sessionId
       );
 
-      // Audit log
-      await recordAudit('SESSION', sessionId, 'ENTRY_RECORDED', operatorId, null, { plate: normalizedPlate, slot: targetSlot.slot_id, vahanVerified: vahanCheck.exists }, 'Vehicle entry logged');
-
-      // Dispatch Entry Welcome SMS via Gateway to vehicle owner
-      const smsPhone = body.phone || vehicle.phone;
-      const welcomeMsg = `[Smart Parking] Welcome ${normalizedPlate}! Slot: ${targetSlot.slot_id}. Entry: ${new Date(entryTime).toLocaleTimeString()}. Slabs: <15m Nil, <60m ₹100, <90m ₹250, <180m ₹500, >180m ₹1000+Ban.`;
-      const smsId = await dispatchSms(sessionId, smsPhone, 'ENTRY_WELCOME', welcomeMsg);
+      let notificationResult = null;
+      let pubsubPublished = false;
+      if (outboxRecord) {
+        const pubResult = await publishOutboxEvent(outboxRecord);
+        pubsubPublished = pubResult.pubsubPublished;
+        notificationResult = pubResult.notificationResult;
+      }
 
       return sendJson(res, 201, {
         success: true,
@@ -729,14 +988,37 @@ const server = http.createServer(async (req, res) => {
           session_id: sessionId,
           vehicle_plate: normalizedPlate,
           slot_id: targetSlot.slot_id,
+          zone: targetSlot.zone,
           category: requestedCategory,
           entry_time: entryTime,
           status: 'ACTIVE',
           owner_name: vehicle.owner_name,
-          phone: smsPhone,
-          welcome_sms_id: smsId,
+          make_model: assignedModel,
+          vehicle_class: vehicleClass,
+          fuel_type: fuelType,
+          registration_state: regState,
+          phone: driverPhone,
+          email: driverEmail,
+          masked_phone: maskPhoneNumber(driverPhone),
+          masked_email: maskEmailAddress(driverEmail),
+          mobile_verified: Boolean(driverContact && driverContact.mobile_verified),
+          email_verified: Boolean(driverContact && driverContact.email_verified),
           vahan_verified: vahanCheck.exists,
-          vahan_source: vahanCheck.source
+          vahan_source: vahanCheck.source,
+          evidence_storage: {
+            status: uploadResult.storageMode,
+            uri: uploadResult.uri,
+            bucket: uploadResult.bucket,
+            object_path: uploadResult.objectPath
+          },
+          pubsub: {
+            topic: REGISTRATION_TOPIC_NAME,
+            published: pubsubPublished
+          },
+          notifications: {
+            sms_status: notificationResult?.results?.sms ? (notificationResult.results.sms.status || 'SENT') : 'SKIPPED',
+            email_status: notificationResult?.results?.email ? (notificationResult.results.email.status || 'SENT') : 'SKIPPED'
+          }
         }
       });
     }

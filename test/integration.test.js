@@ -31,12 +31,16 @@ test('mParivahan Lookup: returns verified vehicle records', () => {
   assert.strictEqual(bannedLookup.data.isBanned, true);
 });
 
-test('Slot Allocation: assigns 2W and 4W slots correctly from database', () => {
+test('Slot Allocation: assigns 2W and 4W slots correctly from database', async () => {
+  const { initializeDatabase } = require('../database');
+  await initializeDatabase();
+  db.prepare("UPDATE slots SET is_occupied = 0, current_session_id = NULL").run();
+
   const slot2W = db.prepare("SELECT * FROM slots WHERE category = '2W' AND is_occupied = 0 ORDER BY slot_id ASC LIMIT 1").get();
-  assert.ok(slot2W.slot_id.startsWith('2W-'));
+  assert.ok(slot2W && slot2W.slot_id.startsWith('2W-'));
 
   const slot4W = db.prepare("SELECT * FROM slots WHERE category = '4W' AND is_occupied = 0 ORDER BY slot_id ASC LIMIT 1").get();
-  assert.ok(slot4W.slot_id.startsWith('4W-'));
+  assert.ok(slot4W && slot4W.slot_id.startsWith('4W-'));
 });
 
 test('End-to-End Session Lifecycle in SQLite Database', () => {

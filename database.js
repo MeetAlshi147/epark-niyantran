@@ -307,10 +307,15 @@ const db = {
 async function initializeDatabase() {
   if (isPostgres) {
     // Read and apply migration DDL on PostgreSQL
-    const migrationFile = path.join(__dirname, 'migrations', '001_initial_schema.sql');
-    if (fs.existsSync(migrationFile)) {
-      const ddl = fs.readFileSync(migrationFile, 'utf8');
-      await db.exec(ddl);
+    const migration1 = path.join(__dirname, 'migrations', '001_initial_schema.sql');
+    if (fs.existsSync(migration1)) {
+      const ddl1 = fs.readFileSync(migration1, 'utf8');
+      await db.exec(ddl1);
+    }
+    const migration2 = path.join(__dirname, 'migrations', '002_vehicle_registration_workflow.sql');
+    if (fs.existsSync(migration2)) {
+      const ddl2 = fs.readFileSync(migration2, 'utf8');
+      await db.exec(ddl2);
     }
   } else {
     // SQLite Schema
@@ -327,7 +332,51 @@ async function initializeDatabase() {
         ban_until TEXT,
         has_pending_fine INTEGER DEFAULT 0,
         pending_fine_amount REAL DEFAULT 0,
-        created_at TEXT NOT NULL
+        vehicle_class TEXT,
+        fuel_type TEXT,
+        registration_state TEXT,
+        verification_provider TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS driver_contacts (
+        contact_id TEXT PRIMARY KEY,
+        phone TEXT NOT NULL,
+        email TEXT,
+        mobile_verified INTEGER DEFAULT 0,
+        email_verified INTEGER DEFAULT 0,
+        mobile_verified_at TEXT,
+        email_verified_at TEXT,
+        consent_timestamp TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS otp_verifications (
+        otp_id TEXT PRIMARY KEY,
+        destination TEXT NOT NULL,
+        otp_type TEXT NOT NULL,
+        otp_hash TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        attempts_count INTEGER DEFAULT 0,
+        max_attempts INTEGER DEFAULT 5,
+        verified INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL,
+        last_sent_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS outbox_events (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        aggregate_type TEXT NOT NULL,
+        aggregate_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        retry_count INTEGER DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        published_at TEXT
       );
 
       CREATE TABLE IF NOT EXISTS slots (
@@ -359,9 +408,14 @@ async function initializeDatabase() {
         operator_entry_id TEXT NOT NULL,
         operator_exit_id TEXT,
         five_min_reminder_sent INTEGER DEFAULT 0,
+        contact_id TEXT,
+        parking_zone TEXT,
+        parking_bay TEXT,
+        verification_status TEXT DEFAULT 'UNVERIFIED',
         created_at TEXT NOT NULL,
         FOREIGN KEY (vehicle_plate) REFERENCES vehicles(plate),
-        FOREIGN KEY (slot_id) REFERENCES slots(slot_id)
+        FOREIGN KEY (slot_id) REFERENCES slots(slot_id),
+        FOREIGN KEY (contact_id) REFERENCES driver_contacts(contact_id)
       );
 
       CREATE TABLE IF NOT EXISTS evidence (
@@ -374,6 +428,10 @@ async function initializeDatabase() {
         manual_correction INTEGER DEFAULT 0,
         corrected_by_operator_id TEXT,
         notes TEXT,
+        gcs_bucket TEXT,
+        gcs_object_path TEXT,
+        gcs_upload_status TEXT DEFAULT 'PENDING',
+        cropped_image_path TEXT,
         timestamp TEXT NOT NULL,
         FOREIGN KEY (session_id) REFERENCES sessions(session_id)
       );
@@ -403,7 +461,12 @@ async function initializeDatabase() {
         scheduled_time TEXT NOT NULL,
         sent_time TEXT,
         retry_count INTEGER DEFAULT 0,
-        failure_reason TEXT
+        failure_reason TEXT,
+        channel TEXT DEFAULT 'SMS',
+        recipient_email TEXT,
+        email_subject TEXT,
+        provider_message_id TEXT,
+        updated_at TEXT
       );
 
       CREATE TABLE IF NOT EXISTS audit_events (
@@ -424,6 +487,31 @@ async function initializeDatabase() {
         updated_at TEXT NOT NULL
       );
     `);
+
+    // Ensure columns exist on previously created SQLite tables (graceful migration)
+    const addColumnSafe = (table, colDef) => {
+      try {
+        sqliteDb.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+      } catch (_) {}
+    };
+    addColumnSafe('vehicles', 'vehicle_class TEXT');
+    addColumnSafe('vehicles', 'fuel_type TEXT');
+    addColumnSafe('vehicles', 'registration_state TEXT');
+    addColumnSafe('vehicles', 'verification_provider TEXT');
+    addColumnSafe('vehicles', 'updated_at TEXT');
+    addColumnSafe('sessions', 'contact_id TEXT');
+    addColumnSafe('sessions', 'parking_zone TEXT');
+    addColumnSafe('sessions', 'parking_bay TEXT');
+    addColumnSafe('sessions', 'verification_status TEXT DEFAULT "UNVERIFIED"');
+    addColumnSafe('evidence', 'gcs_bucket TEXT');
+    addColumnSafe('evidence', 'gcs_object_path TEXT');
+    addColumnSafe('evidence', 'gcs_upload_status TEXT DEFAULT "PENDING"');
+    addColumnSafe('evidence', 'cropped_image_path TEXT');
+    addColumnSafe('notifications', 'channel TEXT DEFAULT "SMS"');
+    addColumnSafe('notifications', 'recipient_email TEXT');
+    addColumnSafe('notifications', 'email_subject TEXT');
+    addColumnSafe('notifications', 'provider_message_id TEXT');
+    addColumnSafe('notifications', 'updated_at TEXT');
   }
 
   // Seed default slots if not already populated
