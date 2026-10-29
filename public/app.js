@@ -190,6 +190,16 @@ function handleRoute() {
     document.getElementById('view-dashboard')?.classList.remove('hidden');
   }
 
+  // Auto-populate & synchronize exit terminal on navigation
+  if (route === 'exit') {
+    populateExitSessionSelect();
+    if (state.exitWizard.selectedSessionId) {
+      handleExitSessionSelect(state.exitWizard.selectedSessionId);
+    } else if (state.activeSessions.length > 0) {
+      handleExitSessionSelect(state.activeSessions[0].session_id);
+    }
+  }
+
   // Close mobile sidebar on route switch
   document.getElementById('appSidebar')?.classList.remove('mobile-open');
 
@@ -293,21 +303,25 @@ async function loadSlots() {
     state.slots = data.slots || [];
     const stats = data.stats || {};
 
-    // 1. Update KPI Metric Cards
+    // 1. Update KPI Metric Cards directly from live slot state
     const totalEl = document.getElementById('metricTotalBays');
     const availEl = document.getElementById('metricAvailableBays');
     const activeEl = document.getElementById('metricActiveParked');
 
-    if (totalEl) totalEl.textContent = stats.total || 28;
-    if (availEl) availEl.textContent = stats.totalVacant || 27;
-    if (activeEl) activeEl.textContent = stats.totalOccupied || 1;
+    const totalCount = stats.total || (state.slots.length > 0 ? state.slots.length : 28);
+    const occupiedCount = state.slots.filter(s => s.is_occupied === 1).length;
+    const vacantCount = Math.max(0, totalCount - occupiedCount);
+
+    if (totalEl) totalEl.textContent = totalCount;
+    if (availEl) availEl.textContent = vacantCount;
+    if (activeEl) activeEl.textContent = occupiedCount;
 
     // Quick summaries
     const quickVacant = document.getElementById('quickVacantSummary');
-    if (quickVacant) quickVacant.textContent = `${stats.totalVacant || 27} Bays Available`;
+    if (quickVacant) quickVacant.textContent = `${vacantCount} Bays Available`;
 
     const quickOccupied = document.getElementById('quickOccupiedSummary');
-    if (quickOccupied) quickOccupied.textContent = `${stats.totalOccupied || 1} Active Session(s)`;
+    if (quickOccupied) quickOccupied.textContent = `${occupiedCount} Active Session(s)`;
 
     // 2. Render Live Parking Grid Page
     renderLiveParkingGrid();
@@ -360,9 +374,10 @@ async function loadReports() {
     const repAgn = document.getElementById('repAgencyShare');
     const repFac = document.getElementById('repFacilityShare');
 
-    const totalRev = Number(data.totalRevenue || 0);
-    const agencyShare = Number(data.agencyRevenueShare || 0);
-    const facilityShare = Number(data.facilityRevenueShare || (totalRev - agencyShare));
+    const s = data.summary || data;
+    const totalRev = Number(s.totalRevenueCollected ?? s.totalRevenue ?? data.totalRevenue ?? 0);
+    const agencyShare = Number(s.agencyShare10Percent ?? s.agencyRevenueShare ?? data.agencyRevenueShare ?? 0);
+    const facilityShare = Number(s.collegeFacilityShare90Percent ?? s.facilityRevenueShare ?? data.facilityRevenueShare ?? (totalRev - agencyShare));
 
     if (revEl) revEl.textContent = `₹${totalRev.toFixed(0)}`;
     if (agnEl) agnEl.textContent = `₹${agencyShare.toFixed(0)}`;
@@ -586,8 +601,11 @@ function renderDashboardSessionsTable() {
 
   tbody.innerHTML = state.activeSessions.slice(0, 5).map((s, idx) => {
     const isOverdue = s.duration_seconds > 10800; // >180m
+    const isPendingPayment = s.status === 'PENDING_PAYMENT';
     const statusBadge = isOverdue 
       ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 text-rose-400 border border-rose-500/20">Overdue</span>`
+      : isPendingPayment
+      ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20">Pending Pay</span>`
       : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Active</span>`;
 
     return `
@@ -619,8 +637,11 @@ function renderSessionsPageTable() {
 
   tbody.innerHTML = state.activeSessions.map((s, idx) => {
     const isOverdue = s.duration_seconds > 10800;
+    const isPendingPayment = s.status === 'PENDING_PAYMENT';
     const statusBadge = isOverdue 
       ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 text-rose-400 border border-rose-500/20">Overdue</span>`
+      : isPendingPayment
+      ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20">Pending Pay</span>`
       : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Active</span>`;
 
     return `
@@ -945,6 +966,10 @@ async function processVehicleImage(dataUrl) {
 
   showToast('Analyzing Plate', 'Running OCR on vehicle image...', 'info');
 
+  let recognizedPlate = null;
+  let confidenceScore = '95%';
+
+  // 1. Server-side OCR analysis
   try {
     const res = await fetch('/api/ocr/recognize', {
       method: 'POST',
@@ -952,17 +977,52 @@ async function processVehicleImage(dataUrl) {
       body: JSON.stringify({ image: dataUrl })
     });
     const data = await res.json();
-    if (data.success && data.recognizedPlate) {
-      state.entryWizard.plate = data.recognizedPlate;
-      state.entryWizard.ocrConfidence = `${Math.round((data.confidence || 0.96) * 100)}%`;
-      updateHSRPDisplay(data.recognizedPlate);
-      lookupRtoVehicle(data.recognizedPlate);
-      showToast('Plate Recognized', `${data.recognizedPlate} (${state.entryWizard.ocrConfidence})`, 'success');
-    } else {
-      updateHSRPDisplay(state.entryWizard.plate);
+    if (data.success) {
+      const candidate = data.plate || data.recognizedPlate || data.formatted || (data.ocr && data.ocr.normalized);
+      if (candidate && candidate.length >= 6) {
+        recognizedPlate = candidate.replace(/\s+/g, '').toUpperCase();
+        if (data.confidence) {
+          confidenceScore = `${Math.round(data.confidence * 100)}%`;
+        }
+      }
     }
-  } catch (_) {
+  } catch (err) {
+    console.warn('Server OCR request error:', err);
+  }
+
+  // 2. Client-side Tesseract.js in-browser fallback
+  if (!recognizedPlate && window.Tesseract && typeof window.Tesseract.recognize === 'function') {
+    try {
+      const { data: { text, confidence } } = await window.Tesseract.recognize(dataUrl, 'eng');
+      if (text && text.trim()) {
+        const cleaned = text.toUpperCase().replace(/[^A-Z0-9\s]/g, ' ');
+        const match = cleaned.match(/\b([A-Z]{2})\s*([0-9OQILZSB]{1,2})\s*([A-Z]{1,3})\s*([0-9OQILZSB]{4})\b/) ||
+                      cleaned.match(/\b([0-9]{2})\s*BH\s*([0-9]{4})\s*([A-Z]{1,2})\b/) ||
+                      cleaned.match(/\b([A-Z]{2}[0-9]{1,2}[A-Z]{1,2}[0-9]{4})\b/);
+        if (match) {
+          recognizedPlate = match[0].replace(/\s+/g, '');
+          confidenceScore = `${Math.min(99, Math.max(75, Math.round(confidence || 90)))}%`;
+        }
+      }
+    } catch (tessErr) {
+      console.warn('Client Tesseract fallback error:', tessErr);
+    }
+  }
+
+  // 3. Apply recognized plate
+  if (recognizedPlate) {
+    state.entryWizard.plate = recognizedPlate;
+    state.entryWizard.ocrConfidence = confidenceScore;
+    updateHSRPDisplay(recognizedPlate);
+    lookupRtoVehicle(recognizedPlate);
+    const inputEdit = document.getElementById('inputEditOcrPlate');
+    if (inputEdit) inputEdit.value = recognizedPlate;
+    const confirmPlate = document.getElementById('confirmPlate');
+    if (confirmPlate) confirmPlate.textContent = recognizedPlate;
+    showToast('Plate Recognized', `${recognizedPlate} (${confidenceScore})`, 'success');
+  } else {
     updateHSRPDisplay(state.entryWizard.plate);
+    showToast('Manual Entry Ready', 'Could not detect plate clearly. You can click Edit to change plate number.', 'info');
   }
 }
 
@@ -998,9 +1058,16 @@ function renderEntrySlotPicker() {
   const targetCategory = state.entryWizard.category || '4W';
   const matchingSlots = state.slots.filter(s => s.category === targetCategory);
 
+  // Auto-pick first available vacant bay if currently selected is occupied or unset
+  const vacantSlots = matchingSlots.filter(s => s.is_occupied === 0);
+  const isCurrentVacant = vacantSlots.some(s => s.slot_id === state.entryWizard.selectedSlot);
+  if (!isCurrentVacant) {
+    state.entryWizard.selectedSlot = vacantSlots.length > 0 ? vacantSlots[0].slot_id : null;
+  }
+
   container.innerHTML = matchingSlots.map(s => {
     const isOccupied = s.is_occupied === 1;
-    const isSelected = s.slot_id === state.entryWizard.selectedSlot;
+    const isSelected = !isOccupied && s.slot_id === state.entryWizard.selectedSlot;
     const selectClass = isSelected ? 'bay-selected' : '';
     const statusClass = isOccupied ? 'bay-occupied opacity-40 cursor-not-allowed' : 'bay-vacant cursor-pointer';
 
@@ -1015,7 +1082,9 @@ function renderEntrySlotPicker() {
 
   const selText = document.getElementById('entrySelectedSlotText');
   if (selText) {
-    selText.textContent = `${state.entryWizard.selectedSlot || 'Auto'} (Zone ${targetCategory === '2W' ? 'A' : 'B'})`;
+    selText.textContent = state.entryWizard.selectedSlot 
+      ? `${state.entryWizard.selectedSlot} (Zone ${targetCategory === '2W' ? 'A' : 'B'})`
+      : `No vacant bays in Zone ${targetCategory === '2W' ? 'A' : 'B'}`;
   }
 }
 
@@ -1122,13 +1191,17 @@ function populateExitSessionSelect() {
   const select = document.getElementById('exitSessionSelect');
   if (!select) return;
 
-  const currentVal = select.value;
+  const currentVal = state.exitWizard.selectedSessionId || select.value;
   select.innerHTML = '<option value="">-- Choose Active Session --</option>' +
     state.activeSessions.map(s => `
       <option value="${s.session_id}" ${s.session_id === currentVal ? 'selected' : ''}>
-        ${s.vehicle_plate} — ${s.slot_id} (${s.make_model || 'Vehicle'})
+        ${s.vehicle_plate} — ${s.slot_id} (${s.make_model || 'Vehicle'})${s.status === 'PENDING_PAYMENT' ? ' [Pending Payment]' : ''}
       </option>
     `).join('');
+
+  if (currentVal && state.activeSessions.some(s => s.session_id === currentVal)) {
+    select.value = currentVal;
+  }
 }
 
 function quickExitSession(sessionId) {
@@ -1236,17 +1309,30 @@ async function submitExitPayment() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        payment_method: state.exitWizard.paymentMethod,
+        settle_payment: true,
+        payment_method: state.exitWizard.paymentMethod || 'UPI_QR',
         operator_id: state.currentOperator
       })
     });
     const data = await res.json();
 
     if (data.success) {
-      showToast('Payment Completed', `Bay released successfully. Receipt generated.`, 'success');
-      loadSlots();
-      loadActiveSessions();
-      loadReports();
+      // Also invoke callback to guarantee payment record exists and fine is cleared
+      try {
+        await fetch('/api/payments/callback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: sessionId,
+            method: state.exitWizard.paymentMethod || 'UPI_QR',
+            provider_ref: 'TXN-' + Date.now()
+          })
+        });
+      } catch (_) {}
+
+      showToast('Exit Completed', `Bay ${data.slot_freed || ''} released. Payment recorded.`, 'success');
+      state.exitWizard.selectedSessionId = null;
+      await Promise.all([loadSlots(), loadActiveSessions(), loadReports()]);
       navigateTo('dashboard');
     } else {
       showToast('Exit Error', data.error || 'Failed to process vehicle exit', 'error');

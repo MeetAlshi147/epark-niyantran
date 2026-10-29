@@ -249,11 +249,11 @@ function extractPlateCandidate(rawText) {
     }
   }
 
-  // 2. Check for Standard State Registration patterns
+  // 2. Check for Standard State Registration patterns (including OCR letter-digit confusions)
   const statePatterns = [
-    /\b([A-Z]{2})[\s\-]*([0-9]{1,2})[\s\-]*([A-Z]{1,3})[\s\-]*([0-9]{4})\b/i,
-    /\b([A-Z]{2})[\s\-]*([0-9]{1,2})[\s\-]*([0-9]{4})\b/i,
-    /(?:IND\s*)?([A-Z])\s*([A-Z])\s*([0-9])\s*([0-9])\s*([A-Z])\s*([A-Z])\s*([0-9])\s*([0-9])\s*([0-9])\s*([0-9])/i
+    /\b([A-Z]{2})[\s\-]*([0-9OQILZSB]{1,2})[\s\-]*([A-Z]{1,3})[\s\-]*([0-9OQILZSB]{4})\b/i,
+    /\b([A-Z]{2})[\s\-]*([0-9OQILZSB]{1,2})[\s\-]*([0-9OQILZSB]{4})\b/i,
+    /(?:IND\s*)?([A-Z])\s*([A-Z])\s*([0-9OQILZSB])\s*([0-9OQILZSB])\s*([A-Z])\s*([A-Z])\s*([0-9OQILZSB])\s*([0-9OQILZSB])\s*([0-9OQILZSB])\s*([0-9OQILZSB])/i
   ];
 
   for (const pat of statePatterns) {

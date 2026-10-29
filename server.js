@@ -397,6 +397,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           success: ocrResult.success !== false,
           plate: ocrResult.normalized,
+          recognizedPlate: ocrResult.normalized,
           formatted: ocrResult.formatted,
           confidence: ocrResult.confidence,
           ocr: ocrResult
@@ -1096,7 +1097,7 @@ const server = http.createServer(async (req, res) => {
         SELECT s.*, v.owner_name, v.phone, v.make_model, v.has_pending_fine, v.pending_fine_amount, v.is_banned
         FROM sessions s
         JOIN vehicles v ON s.vehicle_plate = v.plate
-        WHERE s.status = 'ACTIVE'
+        WHERE s.status IN ('ACTIVE', 'PENDING_PAYMENT')
         ORDER BY s.entry_time DESC
       `);
 
@@ -1109,6 +1110,7 @@ const server = http.createServer(async (req, res) => {
 
         return {
           ...sess,
+          status: sess.status,
           duration_seconds: durationSeconds,
           duration_formatted: formatDuration(durationSeconds),
           estimated_amount: chargeInfo.basicCharge,
@@ -1135,7 +1137,7 @@ const server = http.createServer(async (req, res) => {
       `, sessionId);
 
       if (!session) return sendJson(res, 404, { success: false, error: 'Session not found' });
-      if (session.status !== 'ACTIVE') {
+      if (session.status !== 'ACTIVE' && session.status !== 'PENDING_PAYMENT') {
         return sendJson(res, 400, { success: false, error: `Session is not active (current status: ${session.status})` });
       }
 
@@ -1155,7 +1157,12 @@ const server = http.createServer(async (req, res) => {
         await recordAudit('VEHICLE', session.vehicle_plate, 'BAN_APPLIED', operatorId, 'ACTIVE', 'BANNED_10_DAYS', 'Parked >180 minutes violation');
       }
 
-      // Update session status to PENDING_PAYMENT
+      const fineAmount = session.has_pending_fine ? toCurrency(50) : toCurrency(0);
+      const totalAmount = toCurrency(toCurrency(billing.basicCharge) + fineAmount);
+      const shouldCompleteImmediately = body.settle_payment === true || body.auto_settle === true || totalAmount === 0;
+      const nextStatus = shouldCompleteImmediately ? 'COMPLETED' : 'PENDING_PAYMENT';
+
+      // Update session status
       await db.run(`
         UPDATE sessions
         SET exit_time = ?,
@@ -1166,7 +1173,7 @@ const server = http.createServer(async (req, res) => {
             total_amount = ?,
             agency_share = ?,
             facility_share = ?,
-            status = 'PENDING_PAYMENT',
+            status = ?,
             operator_exit_id = ?
         WHERE session_id = ?
       `,
@@ -1174,10 +1181,11 @@ const server = http.createServer(async (req, res) => {
         durationSeconds,
         billing.tierLabel,
         toCurrency(billing.basicCharge),
-        session.has_pending_fine ? toCurrency(50) : toCurrency(0),
-        toCurrency(toCurrency(billing.basicCharge) + (session.has_pending_fine ? toCurrency(50) : toCurrency(0))),
+        fineAmount,
+        totalAmount,
         toCurrency(billing.agencyShare),
         toCurrency(billing.facilityShare),
+        nextStatus,
         operatorId,
         sessionId
       );
@@ -1199,7 +1207,48 @@ const server = http.createServer(async (req, res) => {
         exitTime
       );
 
-      // Generate payment link
+      // If completing immediately, free slot, clear fines and record payment
+      if (shouldCompleteImmediately) {
+        await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', session.slot_id);
+        await db.run('UPDATE vehicles SET has_pending_fine = 0, pending_fine_amount = 0 WHERE plate = ?', session.vehicle_plate);
+
+        const paymentRecordId = 'PAY-' + Date.now();
+        const txnRef = 'TXN-' + crypto.randomBytes(6).toString('hex').toUpperCase();
+        await db.run(`
+          INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
+          VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, 'VERIFIED', ?)
+        `,
+          paymentRecordId,
+          sessionId,
+          session.vehicle_plate,
+          txnRef,
+          totalAmount,
+          body.payment_method || (totalAmount === 0 ? 'COMPLIMENTARY' : 'UPI_QR'),
+          exitTime,
+          crypto.createHash('sha256').update(sessionId + txnRef + totalAmount).digest('hex')
+        );
+
+        await recordAudit('SESSION', sessionId, 'EXIT_AND_PAYMENT_COMPLETED', operatorId, session.status, 'COMPLETED', `Bill ₹${totalAmount} settled, slot ${session.slot_id} freed`);
+
+        return sendJson(res, 200, {
+          success: true,
+          status: 'COMPLETED',
+          session_id: sessionId,
+          vehicle_plate: session.vehicle_plate,
+          slot_freed: session.slot_id,
+          duration_seconds: durationSeconds,
+          duration_formatted: billing.durationFormatted,
+          tier_label: billing.tierLabel,
+          basic_charge: billing.basicCharge,
+          total_amount: totalAmount,
+          agency_share: billing.agencyShare,
+          facility_share: billing.facilityShare,
+          ban_applied: banApplied,
+          ban_until: banUntil
+        });
+      }
+
+      // Generate payment link for pending payment
       const host = req.headers.host || 'localhost:3000';
       const protocol = req.headers['x-forwarded-proto'] || 'http';
       const paymentLink = `${protocol}://${host}/pay/${sessionId}`;
@@ -1208,16 +1257,18 @@ const server = http.createServer(async (req, res) => {
       const smsBody = `[Smart Parking] Exit recorded for ${session.vehicle_plate}. Duration: ${billing.durationFormatted}. Total Charge: ₹${billing.basicCharge}. Pay securely online at: ${paymentLink} (Ref: ${sessionId}).`;
       const smsId = await dispatchSms(sessionId, session.phone, 'PAYMENT_LINK', smsBody);
 
-      await recordAudit('SESSION', sessionId, 'EXIT_RECORDED', operatorId, 'ACTIVE', 'PENDING_PAYMENT', `Bill: ₹${billing.basicCharge}`);
+      await recordAudit('SESSION', sessionId, 'EXIT_RECORDED', operatorId, session.status, 'PENDING_PAYMENT', `Bill: ₹${billing.basicCharge}`);
 
       return sendJson(res, 200, {
         success: true,
+        status: 'PENDING_PAYMENT',
         session_id: sessionId,
         vehicle_plate: session.vehicle_plate,
         duration_seconds: durationSeconds,
         duration_formatted: billing.durationFormatted,
         tier_label: billing.tierLabel,
         basic_charge: billing.basicCharge,
+        total_amount: totalAmount,
         agency_share: billing.agencyShare,
         facility_share: billing.facilityShare,
         ban_applied: banApplied,
