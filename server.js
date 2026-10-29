@@ -379,7 +379,10 @@ const server = http.createServer(async (req, res) => {
       try {
         const ocrResult = await recognizePlateFromImage(imagePayload, plateHint);
         return sendJson(res, 200, {
-          success: true,
+          success: ocrResult.success !== false,
+          plate: ocrResult.normalized,
+          formatted: ocrResult.formatted,
+          confidence: ocrResult.confidence,
           ocr: ocrResult
         });
       } catch (ocrErr) {

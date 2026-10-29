@@ -133,7 +133,19 @@ function initTabs() {
 // Format Plate
 function formatPlateDisplay(plate) {
   if (!plate) return '';
-  const clean = plate.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  let clean = plate.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (clean.startsWith('IND') && clean.length >= 10) {
+    const withoutInd = clean.slice(3);
+    if (/^[A-Z]{2}[0-9]/.test(withoutInd) || /^[0-9]{2}BH/.test(withoutInd)) {
+      clean = withoutInd;
+    }
+  }
+  // Bharat (BH) Series: 22 BH 6517 AA
+  const bhMatch = clean.match(/^([0-9]{2})(BH)([0-9]{4})([A-Z]{0,2})$/);
+  if (bhMatch) {
+    return (bhMatch[1] + ' ' + bhMatch[2] + ' ' + bhMatch[3] + (bhMatch[4] ? ' ' + bhMatch[4] : '')).trim();
+  }
+  // Standard State: MH 12 AB 1234
   if (clean.length >= 8) {
     const st = clean.substring(0, 2);
     const rto = clean.substring(2, 4);
@@ -478,6 +490,73 @@ function initEntryWorkflow() {
     reader.readAsDataURL(file);
   }
 
+  // Intelligent client-side plate pattern extractor
+  function extractClientPlate(rawText) {
+    if (!rawText || typeof rawText !== 'string') return null;
+    const textToScan = rawText.toUpperCase();
+
+    // 1. Bharat Series (BH)
+    const bhPatterns = [
+      /\b([0-9]{2})\s*BH\s*([0-9]{4})\s*([A-Z]{1,2})\b/i,
+      /\b([0-9]{2})\s*BH\s*([0-9]{4})\b/i,
+      /(?:IND\s*)?([0-9])\s*([0-9])\s*B\s*H\s*([0-9])\s*([0-9])\s*([0-9])\s*([0-9])(?:\s*([A-Z]))?(?:\s*([A-Z]))?/i
+    ];
+    for (const pat of bhPatterns) {
+      const m = textToScan.match(pat);
+      if (m) {
+        if (pat === bhPatterns[2]) {
+          return m[1] + m[2] + 'BH' + m[3] + m[4] + m[5] + m[6] + (m[7] || '') + (m[8] || '');
+        }
+        return m[1] + 'BH' + m[2] + (m[3] || '');
+      }
+    }
+
+    // 2. Standard State (e.g. MH 12 AB 1234)
+    const statePatterns = [
+      /\b([A-Z]{2})[\s\-]*([0-9]{1,2})[\s\-]*([A-Z]{1,3})[\s\-]*([0-9]{4})\b/i,
+      /\b([A-Z]{2})[\s\-]*([0-9]{1,2})[\s\-]*([0-9]{4})\b/i,
+      /(?:IND\s*)?([A-Z])\s*([A-Z])\s*([0-9])\s*([0-9])\s*([A-Z])\s*([A-Z])\s*([0-9])\s*([0-9])\s*([0-9])\s*([0-9])/i
+    ];
+    for (const pat of statePatterns) {
+      const m = textToScan.match(pat);
+      if (m) {
+        if (pat === statePatterns[2]) {
+          return m[1] + m[2] + m[3] + m[4] + m[5] + m[6] + m[7] + m[8] + m[9] + m[10];
+        }
+        return m[1] + m[2].padStart(2, '0') + (m[3] || '') + m[4];
+      }
+    }
+
+    // 3. Fallback lines
+    const lines = rawText.split(/[\r\n]+/);
+    for (const line of lines) {
+      const norm = line.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^IND/, '');
+      if (norm.length >= 8 && norm.length <= 11) {
+        if (/^[A-Z]{2}[0-9]/.test(norm) || /^[0-9]{2}BH/.test(norm)) return norm;
+      }
+    }
+    return null;
+  }
+
+  // Apply OCR detected plate to interface
+  function applyDetectedPlate(plateStr, confScore = 0.95, source = 'OCR Engine') {
+    if (!plateStr) return;
+    const clean = plateStr.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const ocrText = document.getElementById('ocrPlateText');
+    const ocrConfidence = document.getElementById('ocrConfidenceBadge');
+    const inputPlate = document.getElementById('inputEntryPlate');
+
+    if (ocrText) ocrText.textContent = clean;
+    if (ocrConfidence) {
+      const confPercent = Math.round(confScore * 100);
+      ocrConfidence.textContent = `${confPercent}% confidence`;
+    }
+    if (inputPlate) inputPlate.value = clean;
+    updatePlateVisual(clean);
+    verifyRtoPlate(clean);
+    setEntryStep(2);
+  }
+
   // Process and run OCR on Vehicle Image
   async function processVehicleImage(dataUrl, method = 'UPLOAD') {
     currentEvidenceImage = dataUrl;
@@ -492,10 +571,38 @@ function initEntryWorkflow() {
     // Show loading indicator on OCR plate display
     const ocrText = document.getElementById('ocrPlateText');
     const ocrConfidence = document.getElementById('ocrConfidenceBadge');
+    const ocrEditForm = document.getElementById('ocrEditForm');
+    const inputEditOcrPlate = document.getElementById('inputEditOcrPlate');
     if (ocrText) ocrText.textContent = 'SCANNING...';
-    if (ocrConfidence) ocrConfidence.textContent = 'Running OCR...';
+    if (ocrConfidence) ocrConfidence.textContent = 'Running OCR Engine...';
 
     setEntryStep(1);
+
+    let detected = false;
+
+    // Concurrently attempt Client-Side Browser Tesseract if available
+    if (window.Tesseract && typeof window.Tesseract.recognize === 'function') {
+      window.Tesseract.recognize(dataUrl, 'eng', {
+        logger: (m) => {
+          if (m && m.status === 'recognizing text' && m.progress) {
+            if (ocrConfidence && !detected) {
+              ocrConfidence.textContent = `Scanning: ${Math.round(m.progress * 100)}%`;
+            }
+          }
+        }
+      }).then(({ data }) => {
+        if (!detected && data && data.text) {
+          const clientCand = extractClientPlate(data.text);
+          if (clientCand) {
+            detected = true;
+            const clientConf = data.confidence ? Math.min(0.99, Math.max(0.70, data.confidence / 100)) : 0.95;
+            applyDetectedPlate(clientCand, clientConf, 'Browser WASM OCR');
+          }
+        }
+      }).catch((e) => {
+        console.warn('Client-side OCR notice:', e.message);
+      });
+    }
 
     try {
       const res = await fetch('/api/ocr/recognize', {
@@ -505,27 +612,33 @@ function initEntryWorkflow() {
       });
 
       const data = await res.json();
-      if (data.success && data.plate) {
-        const detectedPlate = data.plate;
-        if (ocrText) ocrText.textContent = detectedPlate;
-        if (ocrConfidence) {
-          const confPercent = Math.round((data.confidence || 0.96) * 100);
-          ocrConfidence.textContent = `${confPercent}% confidence`;
+      const detectedPlate = data.plate || data.ocr?.normalized || data.ocr?.formatted;
+
+      if (data.success && detectedPlate) {
+        detected = true;
+        const conf = data.confidence || data.ocr?.confidence || 0.95;
+        applyDetectedPlate(detectedPlate, conf, 'Server OCR');
+      } else if (!detected) {
+        // No plate pattern found: prompt for manual review rather than forging MH12AB1234
+        if (ocrText) ocrText.textContent = 'CHECK PLATE';
+        if (ocrConfidence) ocrConfidence.textContent = 'Manual review needed';
+        if (ocrEditForm) ocrEditForm.classList.remove('hidden');
+        if (inputEditOcrPlate) {
+          inputEditOcrPlate.value = '';
+          inputEditOcrPlate.placeholder = 'Type plate e.g. 22BH6517AA';
+          inputEditOcrPlate.focus();
         }
-        if (inputPlate) inputPlate.value = detectedPlate;
-        updatePlateVisual(detectedPlate);
-        verifyRtoPlate(detectedPlate);
-        setEntryStep(2);
-      } else {
-        if (ocrText) ocrText.textContent = 'MH12AB1234';
-        if (ocrConfidence) ocrConfidence.textContent = '96% confidence';
-        verifyRtoPlate('MH12AB1234');
       }
     } catch (err) {
-      console.warn('OCR Recognition fallback:', err);
-      if (ocrText) ocrText.textContent = 'MH12AB1234';
-      if (ocrConfidence) ocrConfidence.textContent = '96% confidence';
-      verifyRtoPlate('MH12AB1234');
+      console.warn('Server OCR fetch notice:', err);
+      if (!detected) {
+        if (ocrText) ocrText.textContent = 'CHECK PLATE';
+        if (ocrConfidence) ocrConfidence.textContent = 'Manual review needed';
+        if (ocrEditForm) ocrEditForm.classList.remove('hidden');
+        if (inputEditOcrPlate) {
+          inputEditOcrPlate.focus();
+        }
+      }
     }
   }
 

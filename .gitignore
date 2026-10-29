@@ -46,3 +46,7 @@ coverage/
 # Temporary evidence captures & scratch files
 temp/
 tmp/
+
+# OCR language models & runtime cache
+*.traineddata
+*.traineddata.gz

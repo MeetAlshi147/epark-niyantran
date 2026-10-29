@@ -11,6 +11,8 @@ const {
   isValidIndianPlate,
   lookupMparivahan,
   getStateFromPlate,
+  formatPlateDisplay,
+  extractPlateCandidate,
   recognizePlateFromImage
 } = require('../ocr');
 const {
@@ -112,13 +114,22 @@ test('Registration Module: OCR and Plate Normalization', async () => {
   // Plate syntax validation
   assert.strictEqual(isValidIndianPlate('MH12AB1234'), true);
   assert.strictEqual(isValidIndianPlate('DL01CA9988'), true);
+  assert.strictEqual(isValidIndianPlate('22BH6517AA'), true);
+  assert.strictEqual(isValidIndianPlate('22BH6517'), true);
   assert.strictEqual(isValidIndianPlate('INVALID_PLATE'), false);
+
+  // Bharat Series Normalization & Extraction
+  assert.strictEqual(normalizePlate('IND 22 BH 6517 AA'), '22BH6517AA');
+  assert.strictEqual(formatPlateDisplay('22BH6517AA'), '22 BH 6517 AA');
+  assert.strictEqual(extractPlateCandidate('IND 22 BH 6517 AA\nshutterstock.com - 2144472845'), '22BH6517AA');
+  assert.strictEqual(extractPlateCandidate('2 2 B H 6 5 1 7 AA'), '22BH6517AA');
 
   // State detection
   assert.strictEqual(getStateFromPlate('MH12AB1234'), 'Maharashtra');
   assert.strictEqual(getStateFromPlate('DL01CA9988'), 'Delhi');
   assert.strictEqual(getStateFromPlate('KA05MJ4020'), 'Karnataka');
   assert.strictEqual(getStateFromPlate('HR26DK8372'), 'Haryana');
+  assert.strictEqual(getStateFromPlate('22BH6517AA'), 'Bharat Series (Central/All-India)');
 
   // VAHAN 6-field complete record lookup
   const vahan = lookupMparivahan('MH12AB1234');
@@ -129,6 +140,12 @@ test('Registration Module: OCR and Plate Normalization', async () => {
   assert.strictEqual(vahan.data.fuelType, 'Petrol');
   assert.strictEqual(vahan.data.registrationState, 'Maharashtra');
   assert.strictEqual(vahan.data.rcStatus, 'ACTIVE');
+
+  // Bharat Series VAHAN lookup
+  const bhVahan = lookupMparivahan('22BH6517AA');
+  assert.strictEqual(bhVahan.found, true);
+  assert.strictEqual(bhVahan.data.plate, '22BH6517AA');
+  assert.strictEqual(bhVahan.data.registrationState, 'Bharat Series (Central/All-India)');
 
   // OCR recognition fallback for sample image
   const ocrRes = await recognizePlateFromImage(SAMPLE_DATA_URL, 'MH12AB1234');
