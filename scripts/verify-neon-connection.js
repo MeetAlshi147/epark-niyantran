@@ -3,25 +3,36 @@
 
 /**
  * ==============================================================================
- * eParkNiyantran - Stage 0: Neon PostgreSQL Connectivity & Schema Verifier
+ * eParkNiyantran - Stage 1: Neon PostgreSQL Initialization & Migration Verifier
  *
  * MODES:
  * 1. "read-only" (DEFAULT):
  *    - Connects to Neon over TLS.
- *    - Tests PostgreSQL identity, engine version, and read/write capability.
+ *    - Tests PostgreSQL identity, engine version, and read/write node mode.
  *    - Audits existing schema tables and row counts in information_schema.
  *    - Performs a read-only transaction (BEGIN READ ONLY; SELECT 1; COMMIT;).
- *    - ZERO schema changes, ZERO table creation, ZERO slot seeding.
+ *    - ZERO DDL, ZERO DML, ZERO schema changes, ZERO slot seeding.
  *
- * 2. "apply-migrations-and-seed" (REQUIRES EXPLICIT APPROVAL / INPUT):
- *    - Applies Migration 001 and 002 inside explicit transactions.
- *    - Seeds 28 default bays only if table is empty (skips if populated).
- *    - Tests row-level locking (FOR UPDATE) and rollback isolation.
+ * 2. "apply-schema-migrations" (SCHEMA DDL ONLY):
+ *    - Applies Migration 001 (core schema) and Migration 002 (workflow DDL)
+ *      inside separate explicit transactions (BEGIN ... COMMIT).
+ *    - Creates 11 tables and indexes idempotently (CREATE TABLE IF NOT EXISTS).
+ *    - ZERO rows inserted, ZERO slot seeding.
+ *
+ * 3. "seed-parking-slots" (SLOT SEEDING DML ONLY):
+ *    - Checks if public.slots exists; halts if missing.
+ *    - Checks existing slot count: seeds 28 bays ONLY if count === 0.
+ *    - Skips seeding if slots already exist (never overwrites).
+ *    - Uses ON CONFLICT (slot_id) DO NOTHING.
+ *    - Runs row-level lock test (FOR UPDATE) and rollback isolation test.
+ *
+ * 4. "full-initialization":
+ *    - Runs "apply-schema-migrations" followed by "seed-parking-slots".
  *
  * SAFETY GUARANTEES:
  * - Reads DATABASE_URL strictly from process.env (never from CLI args).
  * - Masks hostnames and credentials; never logs connection secrets.
- * - Never drops or truncates existing parking sessions or slots.
+ * - Idempotent: repeated runs never delete, truncate, or overwrite existing data.
  * ==============================================================================
  */
 
@@ -42,6 +53,12 @@ const modeArg = process.argv.find(a => a.startsWith('--mode='));
 const cliMode = modeArg ? modeArg.split('=')[1] : null;
 const operationMode = process.env.OPERATION_MODE || cliMode || 'read-only';
 
+const VALID_MODES = ['read-only', 'apply-schema-migrations', 'seed-parking-slots', 'full-initialization'];
+if (!VALID_MODES.includes(operationMode)) {
+  console.error(`\n❌ ERROR: Invalid operation mode: "${operationMode}". Valid modes are: ${VALID_MODES.join(', ')}`);
+  process.exit(1);
+}
+
 // Mask connection URL safely for diagnostic logging
 function maskConnectionUrl(connStr) {
   try {
@@ -57,7 +74,7 @@ function maskConnectionUrl(connStr) {
 }
 
 console.log('=================================================================');
-console.log('eParkNiyantran - Neon PostgreSQL Verifier (Stage 0)');
+console.log('eParkNiyantran - Stage 1: Neon PostgreSQL Manager');
 console.log(`Connection Target: ${maskConnectionUrl(rawUrl)}`);
 console.log(`Operation Mode:    ${operationMode.toUpperCase()}`);
 console.log('=================================================================');
@@ -70,14 +87,28 @@ const pool = new Pool({
   ssl: { rejectUnauthorized: false }
 });
 
-async function runVerification() {
+const REQUIRED_TABLES = [
+  'audit_events',
+  'driver_contacts',
+  'evidence',
+  'notifications',
+  'otp_verifications',
+  'outbox_events',
+  'payments',
+  'sessions',
+  'slots',
+  'tariff_configs',
+  'vehicles'
+];
+
+async function run() {
   const client = await pool.connect();
 
   try {
     // --------------------------------------------------------------------------
-    // PHASE 1: TLS Handshake & Database Identity Check (Read-Only)
+    // 1. Connection & Database Identity Check (All modes)
     // --------------------------------------------------------------------------
-    console.log('\n--> [1/4] Testing PostgreSQL TLS Handshake & Database Identity...');
+    console.log('\n--> [1] Testing PostgreSQL TLS Handshake & Identity...');
     const idRes = await client.query(`
       SELECT 
         version(), 
@@ -91,94 +122,83 @@ async function runVerification() {
     console.log(`    ✓ TLS Handshake: ESTABLISHED`);
     console.log(`    ✓ Database: [${idRow.current_database}] | Connected User: [${idRow.current_user}]`);
     console.log(`    ✓ Engine Version: ${engineShort}`);
-    console.log(`    ✓ Target Node Mode: ${idRow.is_read_only ? 'READ_ONLY (Replica)' : 'READ_WRITE (Primary)'}`);
+    console.log(`    ✓ Node Mode: ${idRow.is_read_only ? 'READ_ONLY (Replica)' : 'READ_WRITE (Primary)'}`);
 
-    if (idRow.is_read_only) {
-      throw new Error('Database is in read-only recovery mode. A read-write primary endpoint is required for eParkNiyantran.');
+    if (idRow.is_read_only && operationMode !== 'read-only') {
+      throw new Error('Database is in read-only recovery mode. Cannot execute DDL or DML on a replica.');
     }
 
     // --------------------------------------------------------------------------
-    // PHASE 2: Schema Inspection (Read-Only)
+    // 2. Schema Table Audit (All modes)
     // --------------------------------------------------------------------------
-    console.log('\n--> [2/4] Inspecting Existing Public Schema Tables...');
-    const tableQuery = `
+    console.log('\n--> [2] Querying Existing Tables in information_schema...');
+    const tablesRes = await client.query(`
       SELECT table_name 
       FROM information_schema.tables 
       WHERE table_schema = 'public' 
       ORDER BY table_name;
-    `;
-    const tablesRes = await client.query(tableQuery);
+    `);
     const existingTables = tablesRes.rows.map(r => r.table_name);
-    
-    console.log(`    ℹ Found ${existingTables.length} public table(s) in database [${idRow.current_database}]:`);
+    console.log(`    ℹ Found ${existingTables.length} public table(s) in [${idRow.current_database}]:`);
     if (existingTables.length === 0) {
-      console.log('      (Database is completely empty. No application tables present.)');
+      console.log('      (Database is empty. No public tables present.)');
     } else {
       for (const t of existingTables) {
         console.log(`      • public.${t}`);
       }
     }
 
-    const requiredTables = [
-      'audit_events',
-      'driver_contacts',
-      'evidence',
-      'notifications',
-      'otp_verifications',
-      'outbox_events',
-      'payments',
-      'sessions',
-      'slots',
-      'tariff_configs',
-      'vehicles'
-    ];
-    const missingTables = requiredTables.filter(t => !existingTables.includes(t));
-    const presentTables = requiredTables.filter(t => existingTables.includes(t));
+    const presentTables = REQUIRED_TABLES.filter(t => existingTables.includes(t));
+    const missingTables = REQUIRED_TABLES.filter(t => !existingTables.includes(t));
+    console.log(`    ℹ Required Application Tables: ${presentTables.length}/${REQUIRED_TABLES.length} present.`);
 
-    console.log(`    ℹ Required Tables Status: ${presentTables.length}/${requiredTables.length} present.`);
-    if (missingTables.length > 0) {
-      console.log(`    ℹ Tables pending migration: ${missingTables.join(', ')}`);
-    }
-
-    // If slots table already exists, inspect bay occupancy
-    if (existingTables.includes('slots')) {
-      console.log('\n--> [3/4] Inspecting Existing Parking Bays in public.slots...');
-      const slotStats = await client.query(`
-        SELECT 
-          category,
-          COUNT(*) as total,
-          SUM(CASE WHEN is_occupied = 1 THEN 1 ELSE 0 END) as occupied,
-          SUM(CASE WHEN is_occupied = 0 THEN 1 ELSE 0 END) as vacant
-        FROM slots 
-        GROUP BY category
-        ORDER BY category;
-      `);
-      for (const row of slotStats.rows) {
-        console.log(`    ✓ Category ${row.category}: ${row.total} bays (${row.occupied} occupied, ${row.vacant} vacant)`);
+    // --------------------------------------------------------------------------
+    // MODE: "read-only"
+    // --------------------------------------------------------------------------
+    if (operationMode === 'read-only') {
+      if (existingTables.includes('slots')) {
+        console.log('\n--> [3] Inspecting Parking Bays in public.slots...');
+        const slotStats = await client.query(`
+          SELECT 
+            category,
+            COUNT(*) as total,
+            SUM(CASE WHEN is_occupied = 1 THEN 1 ELSE 0 END) as occupied,
+            SUM(CASE WHEN is_occupied = 0 THEN 1 ELSE 0 END) as vacant
+          FROM slots 
+          GROUP BY category
+          ORDER BY category;
+        `);
+        for (const row of slotStats.rows) {
+          console.log(`    ✓ Category ${row.category}: ${row.total} bays (${row.occupied || 0} occupied, ${row.vacant || 0} vacant)`);
+        }
+      } else {
+        console.log('\n--> [3] Parking Bays: public.slots table not yet created.');
       }
-    } else {
-      console.log('\n--> [3/4] Parking Bays: public.slots table not yet created.');
+
+      console.log('\n--> [4] Verifying Read-Only Transaction Engine...');
+      await client.query('BEGIN READ ONLY;');
+      const txTest = await client.query('SELECT txid_current_if_assigned() as txid, NOW() as server_now;');
+      await client.query('COMMIT;');
+      console.log(`    ✓ Read-only transaction verified. Server time: ${txTest.rows[0].server_now.toISOString()}`);
+
+      console.log('\n=================================================================');
+      console.log('ℹ READ-ONLY AUDIT COMPLETE.');
+      console.log('ℹ ZERO DDL and ZERO DML statements executed.');
+      console.log('ℹ No tables created, no rows inserted, no existing data modified.');
+      console.log('=================================================================');
+      return;
     }
 
     // --------------------------------------------------------------------------
-    // PHASE 3: Read-Only Transaction Safety Test
+    // MODE: "apply-schema-migrations" (or part of "full-initialization")
     // --------------------------------------------------------------------------
-    console.log('\n--> [4/4] Verifying Transaction Engine & Isolation...');
-    await client.query('BEGIN READ ONLY;');
-    const txTest = await client.query('SELECT txid_current_if_assigned() as txid, NOW() as server_now;');
-    await client.query('COMMIT;');
-    console.log(`    ✓ Read-only transaction completed cleanly. Server time: ${txTest.rows[0].server_now.toISOString()}`);
-
-    // --------------------------------------------------------------------------
-    // CONDITIONAL PHASE 4: Migrations & Seeding (ONLY when explicitly requested)
-    // --------------------------------------------------------------------------
-    if (operationMode === 'apply-migrations-and-seed') {
+    if (operationMode === 'apply-schema-migrations' || operationMode === 'full-initialization') {
       console.log('\n=================================================================');
-      console.log('⚡ APPLYING MIGRATIONS & SEEDING (EXPLICIT USER APPROVAL ACTIVE)');
+      console.log('⚡ STEP A: EXECUTING SCHEMA DDL MIGRATIONS (TRANSACTIONAL)');
       console.log('=================================================================');
 
       // Migration 001
-      console.log('\n--> [MIG-1] Executing Migration 001 (Core Schema DDL)...');
+      console.log('\n--> [DDL-1] Applying Migration 001 (Initial Core Schema)...');
       const ddl1 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '001_initial_schema.sql'), 'utf8');
       await client.query('BEGIN');
       try {
@@ -187,11 +207,11 @@ async function runVerification() {
         console.log('    ✓ Migration 001 committed successfully.');
       } catch (err) {
         await client.query('ROLLBACK');
-        throw new Error(`Migration 001 failed: ${err.message}`);
+        throw new Error(`Migration 001 failed and was rolled back: ${err.message}`);
       }
 
       // Migration 002
-      console.log('\n--> [MIG-2] Executing Migration 002 (Registration Workflow DDL)...');
+      console.log('\n--> [DDL-2] Applying Migration 002 (Vehicle Registration Workflow DDL)...');
       const ddl2 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '002_vehicle_registration_workflow.sql'), 'utf8');
       await client.query('BEGIN');
       try {
@@ -200,79 +220,120 @@ async function runVerification() {
         console.log('    ✓ Migration 002 committed successfully.');
       } catch (err) {
         await client.query('ROLLBACK');
-        throw new Error(`Migration 002 failed: ${err.message}`);
+        throw new Error(`Migration 002 failed and was rolled back: ${err.message}`);
       }
 
-      // Slot Seeding
-      console.log('\n--> [SEED] Checking Slot Seeding Status...');
+      // Post-DDL Verification
+      console.log('\n--> [DDL-Audit] Verifying All 11 Tables in information_schema...');
+      const postTables = (await client.query(`
+        SELECT table_name FROM information_schema.tables WHERE table_schema = 'public';
+      `)).rows.map(r => r.table_name);
+      
+      for (const req of REQUIRED_TABLES) {
+        if (!postTables.includes(req)) {
+          throw new Error(`Post-migration audit failed: missing expected table public.${req}`);
+        }
+        console.log(`    ✓ Table verified: public.${req}`);
+      }
+      console.log('    ✓ All 11 tables verified present in public schema.');
+    }
+
+    // --------------------------------------------------------------------------
+    // MODE: "seed-parking-slots" (or part of "full-initialization")
+    // --------------------------------------------------------------------------
+    if (operationMode === 'seed-parking-slots' || operationMode === 'full-initialization') {
+      console.log('\n=================================================================');
+      console.log('⚡ STEP B: SEEDING DEFAULT PARKING SLOTS (28 BAYS)');
+      console.log('=================================================================');
+
+      // Confirm public.slots exists
+      const hasSlots = (await client.query(`
+        SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'slots';
+      `)).rows.length > 0;
+      if (!hasSlots) {
+        throw new Error('Cannot seed parking slots: public.slots table does not exist. Run apply-schema-migrations first.');
+      }
+
       const countRes = await client.query('SELECT COUNT(*) as count FROM slots;');
       let slotCount = parseInt(countRes.rows[0].count, 10);
 
       if (slotCount === 0) {
-        console.log('    ⚡ Seeding 28 bays in transaction...');
+        console.log('    ⚡ Slot table is empty (0 bays). Seeding 28 bays in transaction...');
         await client.query('BEGIN');
         try {
+          // 12 Two-Wheeler bays (Zone A)
           for (let i = 1; i <= 12; i++) {
+            const slotId = `2W-${String(i).padStart(2, '0')}`;
             await client.query(
               `INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
-               VALUES ($1, '2W', 'Zone A (Two-Wheelers)', 0, NULL, 'ONLINE', $2) ON CONFLICT (slot_id) DO NOTHING;`,
-              [`2W-${String(i).padStart(2, '0')}`, `ESP32-NODE-2W-${i}`]
+               VALUES ($1, '2W', 'Zone A (Two-Wheelers)', 0, NULL, 'ONLINE', $2)
+               ON CONFLICT (slot_id) DO NOTHING;`,
+              [slotId, `ESP32-NODE-2W-${i}`]
             );
           }
+          // 16 Four-Wheeler bays (Zone B)
           for (let i = 1; i <= 16; i++) {
+            const slotId = `4W-${String(i).padStart(2, '0')}`;
             await client.query(
               `INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
-               VALUES ($1, '4W', 'Zone B (Four-Wheelers)', 0, NULL, 'ONLINE', $2) ON CONFLICT (slot_id) DO NOTHING;`,
-              [`4W-${String(i).padStart(2, '0')}`, `ESP32-NODE-4W-${i}`]
+               VALUES ($1, '4W', 'Zone B (Four-Wheelers)', 0, NULL, 'ONLINE', $2)
+               ON CONFLICT (slot_id) DO NOTHING;`,
+              [slotId, `ESP32-NODE-4W-${i}`]
             );
           }
           await client.query('COMMIT');
-          console.log('    ✓ Seeded 28 parking bays.');
+          console.log('    ✓ Transaction committed: 28 parking bays seeded.');
         } catch (seedErr) {
           await client.query('ROLLBACK');
-          throw new Error(`Slot seeding failed: ${seedErr.message}`);
+          throw new Error(`Slot seeding failed and was rolled back: ${seedErr.message}`);
         }
       } else {
-        console.log(`    ✓ Existing slots detected (${slotCount} bays). Seeding safely skipped.`);
+        console.log(`    ✓ Existing slot records detected (${slotCount} bays). Seeding safely skipped.`);
+        console.log('    ✓ ON CONFLICT DO NOTHING guarantee preserved: zero rows overwritten.');
       }
 
-      // Row-Level Lock Test
-      console.log('\n--> [LOCK] Testing Concurrency Row Lock (FOR UPDATE)...');
+      // Verify slot totals
+      const twoW = (await client.query("SELECT COUNT(*) as c FROM slots WHERE category = '2W';")).rows[0].c;
+      const fourW = (await client.query("SELECT COUNT(*) as c FROM slots WHERE category = '4W';")).rows[0].c;
+      console.log(`    ✓ Verification: ${twoW} Two-Wheeler bays (Zone A) | ${fourW} Four-Wheeler bays (Zone B)`);
+      if (parseInt(twoW, 10) !== 12 || parseInt(fourW, 10) !== 16) {
+        throw new Error(`Slot count mismatch: expected 12 2W and 16 4W, got ${twoW} and ${fourW}`);
+      }
+
+      // Concurrency Lock Test
+      console.log('\n--> [Lock-Test] Testing Atomic Concurrency Lock (FOR UPDATE)...');
       await client.query('BEGIN');
       const lockRes = await client.query(
         "SELECT slot_id, category, zone FROM slots WHERE is_occupied = 0 ORDER BY slot_id ASC LIMIT 1 FOR UPDATE;"
       );
       if (lockRes.rows.length > 0) {
-        console.log(`    ✓ Acquired lock on slot: ${lockRes.rows[0].slot_id}`);
+        console.log(`    ✓ Acquired row lock on vacant bay: ${lockRes.rows[0].slot_id} (${lockRes.rows[0].zone})`);
       }
       await client.query('COMMIT');
 
       // Rollback Isolation Test
-      console.log('\n--> [ROLLBACK] Testing Rollback Isolation...');
+      console.log('\n--> [Rollback-Test] Testing Transaction Rollback Isolation...');
       await client.query('BEGIN');
-      await client.query("UPDATE slots SET sensor_status = 'TEST_ISOLATION' WHERE slot_id = '2W-01';");
+      await client.query("UPDATE slots SET sensor_status = 'TEST_LOCK_ISOLATION' WHERE slot_id = '2W-01';");
       await client.query('ROLLBACK');
       const rbCheck = await client.query("SELECT sensor_status FROM slots WHERE slot_id = '2W-01';");
-      if (rbCheck.rows[0].sensor_status === 'TEST_ISOLATION') {
+      if (rbCheck.rows[0].sensor_status === 'TEST_LOCK_ISOLATION') {
         throw new Error('Rollback test failed: test status was persisted!');
       }
-      console.log('    ✓ Rollback isolation verified: zero test residue.');
-    } else {
-      console.log('\n=================================================================');
-      console.log('ℹ READ-ONLY VERIFICATION COMPLETE.');
-      console.log('ℹ No tables were created, no migrations applied, no slots seeded.');
-      console.log('ℹ To apply migrations and seed data, re-run with operation_mode: "apply-migrations-and-seed".');
-      console.log('=================================================================');
+      console.log('    ✓ Rollback isolation verified: test update reverted cleanly with zero residue.');
     }
 
-    console.log('\n🎉 ALL CHECKS PASSED SUCCESSFULLY!\n');
+    console.log('\n=================================================================');
+    console.log(`🎉 OPERATION [${operationMode.toUpperCase()}] COMPLETED SUCCESSFULLY!`);
+    console.log('=================================================================\n');
+
   } finally {
     client.release();
     await pool.end();
   }
 }
 
-runVerification().catch((err) => {
-  console.error('\n❌ VERIFICATION FAILED:', err.message);
+run().catch((err) => {
+  console.error('\n❌ OPERATION FAILED:', err.message);
   process.exit(1);
 });

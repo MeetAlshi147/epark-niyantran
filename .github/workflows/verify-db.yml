@@ -4,11 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       operation_mode:
-        description: 'Operation Mode (default: read-only inspection; mutations require explicit selection)'
+        description: 'Operation Mode (default: read-only inspection; write modes require explicit selection)'
         type: choice
         options:
           - 'read-only'
-          - 'apply-migrations-and-seed'
+          - 'apply-schema-migrations'
+          - 'seed-parking-slots'
+          - 'full-initialization'
         default: 'read-only'
         required: true
 
