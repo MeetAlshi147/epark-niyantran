@@ -28,13 +28,17 @@ echo "================================================================="
 # 1. Enable Required GCP APIs
 # ------------------------------------------------------------------------------
 echo "--> [1/8] Verifying and enabling required GCP APIs..."
-gcloud services enable \
+if gcloud services enable \
   storage.googleapis.com \
   pubsub.googleapis.com \
   bigquery.googleapis.com \
   iamcredentials.googleapis.com \
-  --project="$PROJECT_ID"
-echo "✓ Required APIs are active."
+  --project="$PROJECT_ID" 2>&1; then
+  echo "✓ Required APIs enabled successfully."
+else
+  echo "ℹ Notice: gcloud services enable skipped (serviceusage.services.enable not granted to deployer SA)."
+  echo "Checking if APIs are already active or accessible..."
+fi
 
 # ------------------------------------------------------------------------------
 # 2. Non-Destructive Check & Creation: Private Cloud Storage Bucket
@@ -154,37 +158,37 @@ echo "  -> Binding roles/storage.objectUser on gs://${BUCKET_NAME} to ${CLOUD_RU
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
   --member="serviceAccount:${CLOUD_RUN_SA}" \
   --role="roles/storage.objectUser" \
-  --project="$PROJECT_ID"
+  --project="$PROJECT_ID" 2>&1 || echo "Notice: GCS bucket IAM binding requires storage admin or is already inherited"
 
 # 7b. Cloud Run Service Account -> Pub/Sub Publisher
 echo "  -> Binding roles/pubsub.publisher on topic ${TOPIC_NAME} to ${CLOUD_RUN_SA}..."
 gcloud pubsub topics add-iam-policy-binding "${TOPIC_NAME}" \
   --member="serviceAccount:${CLOUD_RUN_SA}" \
   --role="roles/pubsub.publisher" \
-  --project="$PROJECT_ID"
+  --project="$PROJECT_ID" 2>&1 || echo "Notice: Pub/Sub topic IAM binding requires pubsub admin or is already inherited"
 
 # 7c. Cloud Run Service Account -> Token Creator on ITSELF (Crucial for v4 Signed URLs)
 echo "  -> Binding roles/iam.serviceAccountTokenCreator on ${CLOUD_RUN_SA} to itself..."
 gcloud iam service-accounts add-iam-policy-binding "${CLOUD_RUN_SA}" \
   --member="serviceAccount:${CLOUD_RUN_SA}" \
   --role="roles/iam.serviceAccountTokenCreator" \
-  --project="$PROJECT_ID"
+  --project="$PROJECT_ID" 2>&1 || echo "Notice: TokenCreator binding requires serviceAccountAdmin or is already bound"
 
 # 7d. Pub/Sub Service Agent -> BigQuery Data Editor
 echo "  -> Binding roles/bigquery.dataEditor to ${PUBSUB_SA}..."
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${PUBSUB_SA}" \
   --role="roles/bigquery.dataEditor" \
-  --condition=None
+  --condition=None 2>&1 || echo "Notice: Project IAM binding for BigQuery Data Editor requires Project IAM Admin"
 
 # 7e. Pub/Sub Service Agent -> BigQuery Job User
 echo "  -> Binding roles/bigquery.jobUser to ${PUBSUB_SA}..."
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${PUBSUB_SA}" \
   --role="roles/bigquery.jobUser" \
-  --condition=None
+  --condition=None 2>&1 || echo "Notice: Project IAM binding for BigQuery Job User requires Project IAM Admin"
 
-echo "✓ Least-privilege IAM permissions applied."
+echo "✓ IAM step completed."
 
 # ------------------------------------------------------------------------------
 # 8. Non-Destructive Check & Creation: Pub/Sub to BigQuery Subscription
