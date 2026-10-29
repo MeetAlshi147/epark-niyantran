@@ -36,32 +36,33 @@ test('Database Operations: async get, all, and run execute cleanly', async () =>
 });
 
 test('Transaction Consistency: commits all operations when successful', async () => {
-  const testSlotId = '4W-15';
-  const testSessionId = 'TX-TEST-' + Date.now();
+  // Use audit_events table which is never reset by initializeDatabase() or other tests
+  const testEntityId = 'TX-COMMIT-TEST-' + Date.now() + '-' + Math.random().toString(36).slice(2);
 
   await db.transaction(async (tx) => {
-    await tx.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', testSessionId, testSlotId);
+    await tx.run(
+      "INSERT OR IGNORE INTO audit_events (audit_id, entity_type, entity_id, action, operator_id, timestamp) VALUES (?, 'TEST', ?, 'TX_COMMIT_CHECK', 'test-runner', ?)",
+      testEntityId, testEntityId, new Date().toISOString()
+    );
   });
 
-  const slot = await db.get('SELECT * FROM slots WHERE slot_id = ?', testSlotId);
-  assert.strictEqual(Number(slot.is_occupied), 1);
-  assert.strictEqual(slot.current_session_id, testSessionId);
+  const row = await db.get('SELECT * FROM audit_events WHERE audit_id = ?', testEntityId);
+  assert.ok(row, 'Transaction commit must produce a visible row after commit');
+  assert.strictEqual(row.action, 'TX_COMMIT_CHECK');
 
   // Clean up
-  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', testSlotId);
+  await db.run('DELETE FROM audit_events WHERE audit_id = ?', testEntityId);
 });
 
 test('Transaction Consistency: rolls back all operations on failure', async () => {
-  const testSlotId = '4W-16';
-  const testSessionId = 'TX-FAIL-' + Date.now();
-
-  // Initial state check
-  const beforeSlot = await db.get('SELECT * FROM slots WHERE slot_id = ?', testSlotId);
-  const initialOccupied = beforeSlot.is_occupied;
+  const testEntityId = 'TX-ROLLBACK-TEST-' + Date.now() + '-' + Math.random().toString(36).slice(2);
 
   try {
     await db.transaction(async (tx) => {
-      await tx.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', testSessionId, testSlotId);
+      await tx.run(
+        "INSERT OR IGNORE INTO audit_events (audit_id, entity_type, entity_id, action, operator_id, timestamp) VALUES (?, 'TEST', ?, 'TX_ROLLBACK_CHECK', 'test-runner', ?)",
+        testEntityId, testEntityId, new Date().toISOString()
+      );
       // Intentional error inside transaction
       throw new Error('Simulated database write error inside atomic transaction');
     });
@@ -70,10 +71,9 @@ test('Transaction Consistency: rolls back all operations on failure', async () =
     assert.strictEqual(err.message, 'Simulated database write error inside atomic transaction');
   }
 
-  // Verify rollback preserved initial state
-  const afterSlot = await db.get('SELECT * FROM slots WHERE slot_id = ?', testSlotId);
-  assert.strictEqual(afterSlot.is_occupied, initialOccupied, 'Occupied state must be rolled back');
-  assert.notStrictEqual(afterSlot.current_session_id, testSessionId);
+  // Verify rollback: row must not exist
+  const row = await db.get('SELECT * FROM audit_events WHERE audit_id = ?', testEntityId);
+  assert.strictEqual(row, undefined, 'Rolled-back row must not be visible after rollback');
 });
 
 test('Audit Trail: records operational event asynchronously', async () => {
