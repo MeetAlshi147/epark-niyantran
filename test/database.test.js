@@ -41,7 +41,7 @@ test('Transaction Consistency: commits all operations when successful', async ()
 
   await db.transaction(async (tx) => {
     await tx.run(
-      "INSERT OR IGNORE INTO audit_events (audit_id, entity_type, entity_id, action, operator_id, timestamp) VALUES (?, 'TEST', ?, 'TX_COMMIT_CHECK', 'test-runner', ?)",
+      "INSERT INTO audit_events (audit_id, entity_type, entity_id, action, operator_id, timestamp) VALUES (?, 'TEST', ?, 'TX_COMMIT_CHECK', 'test-runner', ?)",
       testEntityId, testEntityId, new Date().toISOString()
     );
   });
@@ -60,7 +60,7 @@ test('Transaction Consistency: rolls back all operations on failure', async () =
   try {
     await db.transaction(async (tx) => {
       await tx.run(
-        "INSERT OR IGNORE INTO audit_events (audit_id, entity_type, entity_id, action, operator_id, timestamp) VALUES (?, 'TEST', ?, 'TX_ROLLBACK_CHECK', 'test-runner', ?)",
+        "INSERT INTO audit_events (audit_id, entity_type, entity_id, action, operator_id, timestamp) VALUES (?, 'TEST', ?, 'TX_ROLLBACK_CHECK', 'test-runner', ?)",
         testEntityId, testEntityId, new Date().toISOString()
       );
       // Intentional error inside transaction

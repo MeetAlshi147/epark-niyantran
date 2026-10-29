@@ -82,7 +82,13 @@ function resolvePostgresSslConfig(connectionUrl) {
 
   if (connectionUrl.includes('sslmode=disable')) return false;
 
-  if (process.env.NODE_ENV === 'production') {
+  // Cloud-hosted PostgreSQL providers (Neon, Supabase, Cloud SQL) enforce TLS
+  if (
+    process.env.NODE_ENV === 'production' ||
+    connectionUrl.includes('sslmode=require') ||
+    connectionUrl.includes('neon.tech') ||
+    connectionUrl.includes('supabase.co')
+  ) {
     return { rejectUnauthorized: false };
   }
   return false;
