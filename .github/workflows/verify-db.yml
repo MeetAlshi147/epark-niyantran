@@ -1,0 +1,43 @@
+name: Verify Neon PostgreSQL Database
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation_mode:
+        description: 'Operation Mode (default: read-only inspection; mutations require explicit selection)'
+        type: choice
+        options:
+          - 'read-only'
+          - 'apply-migrations-and-seed'
+        default: 'read-only'
+        required: true
+
+# Concurrency guard
+concurrency:
+  group: neon-db-verification
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Neon PostgreSQL Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js Runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Execute Neon PostgreSQL Verifier
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          OPERATION_MODE: ${{ github.event.inputs.operation_mode || 'read-only' }}
+        run: |
+          node scripts/verify-neon-connection.js
