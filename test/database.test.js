@@ -44,7 +44,7 @@ test('Transaction Consistency: commits all operations when successful', async ()
   });
 
   const slot = await db.get('SELECT * FROM slots WHERE slot_id = ?', testSlotId);
-  assert.strictEqual(slot.is_occupied, 1);
+  assert.strictEqual(Number(slot.is_occupied), 1);
   assert.strictEqual(slot.current_session_id, testSessionId);
 
   // Clean up
