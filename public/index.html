@@ -115,6 +115,18 @@
     </div>
   </header>
 
+  <!-- EPHEMERAL DEMO WARNING BANNER -->
+  <div id="demoNoticeBanner" class="bg-amber-950/90 border-b border-amber-500/50 px-4 py-2.5 text-amber-200 text-xs">
+    <div class="max-w-7xl mx-auto flex items-center space-x-2.5">
+      <i data-lucide="alert-triangle" class="w-4 h-4 text-amber-400 shrink-0"></i>
+      <span class="leading-relaxed">
+        <strong>⚠️ DEMO EVALUATION MODE:</strong> This deployment operates on temporary in-container SQLite storage without Cloud SQL.
+        Parking sessions, receipts, and audit logs are ephemeral and will reset when Cloud Run restarts or scales.
+        <em>Do not use for real parking management, actual monetary transactions, or sensitive personal data.</em>
+      </span>
+    </div>
+  </div>
+
   <!-- STATS SUMMARY METRICS -->
   <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 w-full">
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">

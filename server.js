@@ -1,9 +1,8 @@
 /**
- * Smart Parking Management System - Backend API Server
- * Built with native Node.js (Zero external dependencies).
+ * eParkNiyantran - Smart Parking Management System Backend API Server
+ * Built for Cloud Run and Node.js runtime.
  * Implements Architecture Diagram, Billing Engine, SMS Service, Payment Gateway, and IoT simulation.
- * Includes official Masters India VAHAN API (https://api-platform.mastersindia.co/api/v2/sbt/VAHAN/),
- * SMS Gateways (Fast2SMS, MSG91, Webhooks, DLT), and Razorpay Payment Gateway integration.
+ * Supports Cloud SQL for PostgreSQL (via pg pool) with seamless SQLite fallback.
  */
 
 const http = require('node:http');
@@ -11,13 +10,23 @@ const fs = require('node:fs');
 const path = require('node:path');
 const url = require('node:url');
 const crypto = require('node:crypto');
+const logger = require('./logger');
+const {
+  applySecurityHeaders,
+  applyCorsHeaders,
+  checkRateLimit,
+  verifyAdminAuth
+} = require('./security');
 const { db, recordAudit } = require('./database');
 const {
   DEFAULT_TARIFF,
   calculateParkingCharge,
   calculateOverdueFine,
   checkFiveMinuteReminder,
-  formatDuration
+  formatDuration,
+  toCurrency,
+  toPaise,
+  fromPaise
 } = require('./billing');
 const {
   normalizePlate,
@@ -35,11 +44,11 @@ const {
   verifyRazorpaySignature
 } = require('./integrations');
 
-const PORT = process.env.PORT || 3000;
+const PORT = parseInt(process.env.PORT, 10) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 /**
- * Helper to parse JSON body
+ * Helper to parse JSON body with payload size safety
  */
 function parseRequestBody(req) {
   return new Promise((resolve, reject) => {
@@ -65,23 +74,51 @@ function parseRequestBody(req) {
 }
 
 /**
- * Send JSON response
+ * Send JSON response with security & CORS headers
  */
 function sendJson(res, statusCode, data) {
+  applySecurityHeaders(res);
+  applyCorsHeaders(null, res);
   res.writeHead(statusCode, {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Operator-Id, X-Role'
+    'Content-Type': 'application/json'
   });
   res.end(JSON.stringify(data));
 }
 
 /**
- * Static file handler
+ * Static file handler with security headers and strict path traversal containment
  */
 function serveStatic(req, res, filePath) {
-  const ext = path.extname(filePath).toLowerCase();
+  applySecurityHeaders(res);
+
+  // Normalize absolute paths and enforce strict boundary containment
+  const absolutePublicDir = path.resolve(PUBLIC_DIR);
+  const resolvedPath = path.resolve(filePath);
+
+  // Strict containment check: resolvedPath must be inside absolutePublicDir
+  if (resolvedPath !== absolutePublicDir && !resolvedPath.startsWith(absolutePublicDir + path.sep)) {
+    logger.warn('Blocked path traversal attempt', { requested: filePath, resolved: resolvedPath });
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    return res.end('403 Forbidden');
+  }
+
+  // Prevent directory listing
+  try {
+    const stats = fs.statSync(resolvedPath);
+    if (stats.isDirectory()) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('403 Forbidden');
+    }
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('404 Not Found');
+    }
+    res.writeHead(500, { 'Content-Type': 'text/plain' });
+    return res.end('500 Server Error');
+  }
+
+  const ext = path.extname(resolvedPath).toLowerCase();
   const mimeTypes = {
     '.html': 'text/html; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
@@ -96,7 +133,7 @@ function serveStatic(req, res, filePath) {
 
   const contentType = mimeTypes[ext] || 'application/octet-stream';
 
-  fs.readFile(filePath, (err, content) => {
+  fs.readFile(resolvedPath, (err, content) => {
     if (err) {
       if (err.code === 'ENOENT') {
         res.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -120,68 +157,74 @@ async function dispatchSms(sessionId, phone, messageType, messageBody) {
     const res = await sendSmsViaGateway(sessionId, phone, messageType, messageBody);
     return res.notificationId;
   } catch (e) {
-    console.error('Failed to dispatch SMS via gateway:', e);
+    logger.error('Failed to dispatch SMS via gateway', e);
     const notifId = 'SMS-' + Date.now();
-    db.prepare(`
+    await db.run(`
       INSERT INTO notifications (notification_id, session_id, recipient_phone, message_type, message_body, dlt_template_id, status, scheduled_time, sent_time, retry_count, failure_reason)
       VALUES (?, ?, ?, ?, ?, 'DLT-TMPL-GEN-00', 'FAILED', ?, ?, 0, ?)
-    `).run(notifId, sessionId, phone || '+91 9800000000', messageType, messageBody, new Date().toISOString(), new Date().toISOString(), e.message);
+    `, notifId, sessionId, phone || '+91 9800000000', messageType, messageBody, new Date().toISOString(), new Date().toISOString(), e.message);
     return notifId;
   }
 }
 
 /**
- * Background Reminder Job (Checks active sessions approaching 5-min threshold)
+ * Reminder Job Logic (Cloud Scheduler compatible)
  */
 async function runReminderChecker() {
   try {
-    const activeSessions = db.prepare(`
+    const activeSessions = await db.all(`
       SELECT s.*, v.phone, v.has_pending_fine
       FROM sessions s
       JOIN vehicles v ON s.vehicle_plate = v.plate
       WHERE s.status = 'ACTIVE' AND s.five_min_reminder_sent = 0
-    `).all();
+    `);
 
     const now = Date.now();
+    let sentCount = 0;
     for (const sess of activeSessions) {
       const entryTimeMs = new Date(sess.entry_time).getTime();
       const durationSeconds = Math.floor((now - entryTimeMs) / 1000);
       
       const reminderCheck = checkFiveMinuteReminder(durationSeconds);
       if (reminderCheck.shouldTrigger) {
-        // Send SMS via gateway
         const msg = `[Smart Parking Alert] Vehicle ${sess.vehicle_plate}: ${reminderCheck.message} Slot: ${sess.slot_id}.`;
         await dispatchSms(sess.session_id, sess.phone, 'FIVE_MIN_REMINDER', msg);
         
-        // Update session flag
-        db.prepare('UPDATE sessions SET five_min_reminder_sent = 1 WHERE session_id = ?').run(sess.session_id);
-        recordAudit('SESSION', sess.session_id, '5MIN_REMINDER_SENT', 'SYSTEM_DAEMON', null, { remainingMinutes: reminderCheck.remainingMinutes }, 'Approaching tier boundary');
+        await db.run('UPDATE sessions SET five_min_reminder_sent = 1 WHERE session_id = ?', sess.session_id);
+        await recordAudit('SESSION', sess.session_id, '5MIN_REMINDER_SENT', 'SYSTEM_DAEMON', null, { remainingMinutes: reminderCheck.remainingMinutes }, 'Approaching tier boundary');
+        sentCount++;
       }
     }
+    return { checkedCount: activeSessions.length, sentCount };
   } catch (e) {
-    console.error('Error running reminder checker:', e);
+    logger.error('Error running reminder checker', e);
+    return { error: e.message };
   }
 }
 
-// Run periodic reminder check every 15 seconds
-setInterval(runReminderChecker, 15000);
+// In local development, run local interval timer unless explicitly disabled
+if (process.env.NODE_ENV !== 'production' && process.env.ENABLE_LOCAL_SCHEDULER !== 'false') {
+  setInterval(runReminderChecker, 15000).unref();
+}
 
 /**
  * Main Request Handler
  */
 const server = http.createServer(async (req, res) => {
-  const parsedUrl = url.parse(req.url, true);
+  const parsedUrl = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
   const pathname = parsedUrl.pathname;
   const method = req.method;
 
   // Handle CORS Preflight
   if (method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Operator-Id, X-Role'
-    });
+    applyCorsHeaders(req, res);
+    res.writeHead(204);
     return res.end();
+  }
+
+  // Rate Limiting on API requests
+  if (pathname.startsWith('/api/') && !checkRateLimit(req, res)) {
+    return;
   }
 
   // Operator ID from header or default
@@ -189,20 +232,43 @@ const server = http.createServer(async (req, res) => {
 
   try {
     // ----------------------------------------------------
-    // API: System Status & Health
+    // API: System Status & Deep Health Check
     // ----------------------------------------------------
     if (pathname === '/api/health' && method === 'GET') {
-      return sendJson(res, 200, {
-        status: 'UP',
+      const dbHealth = await db.checkHealth();
+      const isUp = dbHealth.status === 'healthy';
+      const isDemo = Boolean(process.env.ALLOW_EPHEMERAL_DEMO_SQLITE === 'true' && !db.isPostgres);
+
+      return sendJson(res, isUp ? 200 : 503, {
+        status: isUp ? 'UP' : 'DEGRADED',
         timestamp: new Date().toISOString(),
-        service: 'Smart Parking Management System',
-        version: '1.1.0',
+        service: 'eParkNiyantran Smart Parking System',
+        version: '1.2.0',
+        environment: process.env.NODE_ENV || 'development',
+        database: dbHealth,
+        demoMode: isDemo,
+        demoWarning: isDemo
+          ? 'DEMO EVALUATION MODE: Ephemeral in-container SQLite storage active. Records do not persist across Cloud Run container restarts or scaling. Do not use for real parking operations or real data.'
+          : undefined,
         gateways: {
           vahanEndpoint: 'https://api-platform.mastersindia.co/api/v2/sbt/VAHAN/',
           smsGateway: getApiSettings().sms.provider,
           paymentGateway: getApiSettings().payment.provider
         }
       });
+    }
+
+    // ----------------------------------------------------
+    // API: Cloud Scheduler Webhook for 5-Min Reminder Sweep
+    // ----------------------------------------------------
+    if (pathname === '/api/tasks/reminder-sweep' && method === 'POST') {
+      const auth = verifyAdminAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
+
+      const result = await runReminderChecker();
+      return sendJson(res, 200, { success: true, ...result, timestamp: new Date().toISOString() });
     }
 
     // ----------------------------------------------------
@@ -219,6 +285,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/gateways/settings' && method === 'POST') {
+      const auth = verifyAdminAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
+
       const body = await parseRequestBody(req);
       const current = getApiSettings();
       
@@ -233,7 +304,7 @@ const server = http.createServer(async (req, res) => {
       if (body.sms?.apiKey?.includes('••••')) updated.sms.apiKey = current.sms.apiKey;
       if (body.payment?.keySecret?.includes('••••')) updated.payment.keySecret = current.payment.keySecret;
 
-      saveApiSettings(updated, operatorId);
+      await saveApiSettings(updated, operatorId);
 
       // Return masked settings only
       const maskedResponse = JSON.parse(JSON.stringify(updated));
@@ -244,7 +315,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, message: 'Gateway settings updated successfully.', settings: maskedResponse });
     }
 
-    // Dedicated VAHAN Verification Endpoint (https://api-platform.mastersindia.co/api/v2/sbt/VAHAN/)
+    // Dedicated VAHAN Verification Endpoint
     if (pathname === '/api/vahan/verify' && method === 'POST') {
       const body = await parseRequestBody(req);
       const plate = body.plate || body.reg_no || body.rc_number || '';
@@ -264,8 +335,12 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Test SMS Dispatch
+    // Test SMS Dispatch (Admin Protected to prevent arbitrary SMS abuse)
     if (pathname === '/api/sms/test' && method === 'POST') {
+      const auth = verifyAdminAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
       const body = await parseRequestBody(req);
       const phone = body.phone || '+91 98230 12345';
       const msg = body.message || '[Smart Parking Test] SMS Gateway connection verified successfully!';
@@ -295,37 +370,101 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const session = db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(session_id);
+      const session = await db.get('SELECT * FROM sessions WHERE session_id = ?', session_id);
       if (!session) return sendJson(res, 404, { success: false, error: 'Session not found' });
+
+      // Database-backed idempotency check:
+      // If session is already COMPLETED, safely return existing confirmation without duplicate records or SMS
+      if (session.status === 'COMPLETED') {
+        const existingPayment = await db.get(
+          'SELECT * FROM payments WHERE session_id = ? ORDER BY confirmation_timestamp DESC LIMIT 1',
+          session_id
+        );
+        return sendJson(res, 200, {
+          success: true,
+          idempotent: true,
+          message: 'Payment was already verified and session is completed.',
+          payment_id: existingPayment ? existingPayment.payment_id : (razorpay_payment_id || null),
+          order_id: razorpay_order_id,
+          session_id,
+          slot_freed: session.slot_id
+        });
+      }
 
       const paymentRecordId = razorpay_payment_id || ('PAY-' + Date.now());
       const now = new Date().toISOString();
+      const verifiedAmount = toCurrency(session.total_amount);
 
-      db.prepare(`
-        INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
-        VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, 'VERIFIED', ?)
-      `).run(
-        paymentRecordId,
-        session_id,
-        session.vehicle_plate,
-        razorpay_order_id || 'RAZORPAY',
-        session.total_amount,
-        payMethod || 'RAZORPAY_CHECKOUT',
-        now,
-        razorpay_signature || 'SIG_VERIFIED'
-      );
+      let alreadyProcessed = false;
+      let sessionRow = null;
 
-      // Close session
-      db.prepare("UPDATE sessions SET status = 'COMPLETED' WHERE session_id = ?").run(session_id);
-      db.prepare('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?').run(session.slot_id);
-      db.prepare('UPDATE vehicles SET has_pending_fine = 0, pending_fine_amount = 0 WHERE plate = ?').run(session.vehicle_plate);
+      await db.transaction(async (tx) => {
+        // Fetch session row with row-level lock (FOR UPDATE in PostgreSQL; stripped in SQLite)
+        sessionRow = await tx.get(
+          'SELECT session_id, status, vehicle_plate, slot_id, total_amount FROM sessions WHERE session_id = ? FOR UPDATE',
+          session_id
+        );
 
-      // Send Receipt SMS
-      const vehicle = db.prepare('SELECT phone FROM vehicles WHERE plate = ?').get(session.vehicle_plate);
-      const receiptMsg = `[Smart Parking] Payment of ₹${session.total_amount} verified via Razorpay (${paymentRecordId}). Slot ${session.slot_id} freed. Gate barrier OPEN. Thank you!`;
+        if (!sessionRow || sessionRow.status === 'COMPLETED') {
+          alreadyProcessed = true;
+          return;
+        }
+
+        // Atomic conditional update: strictly 1 concurrent worker transitions status to 'COMPLETED'
+        const closeResult = await tx.run(
+          "UPDATE sessions SET status = 'COMPLETED' WHERE session_id = ? AND status != 'COMPLETED'",
+          session_id
+        );
+
+        const affected = closeResult ? (closeResult.changes || closeResult.rowCount || 0) : 0;
+        if (affected !== 1) {
+          alreadyProcessed = true;
+          return;
+        }
+
+        // Record verified payment with conflict safety
+        await tx.run(`
+          INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
+          VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, 'VERIFIED', ?)
+          ON CONFLICT (payment_id) DO NOTHING
+        `,
+          paymentRecordId,
+          session_id,
+          sessionRow.vehicle_plate,
+          razorpay_order_id || 'RAZORPAY',
+          verifiedAmount,
+          payMethod || 'RAZORPAY_CHECKOUT',
+          now,
+          razorpay_signature || 'SIG_VERIFIED'
+        );
+
+        // Free slot and clear fine atomically
+        await tx.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', sessionRow.slot_id);
+        await tx.run('UPDATE vehicles SET has_pending_fine = 0, pending_fine_amount = 0 WHERE plate = ?', sessionRow.vehicle_plate);
+      });
+
+      if (alreadyProcessed) {
+        const existingPayment = await db.get(
+          'SELECT * FROM payments WHERE session_id = ? ORDER BY confirmation_timestamp DESC LIMIT 1',
+          session_id
+        );
+        return sendJson(res, 200, {
+          success: true,
+          idempotent: true,
+          message: 'Payment was already verified and session is completed.',
+          payment_id: existingPayment ? existingPayment.payment_id : paymentRecordId,
+          order_id: razorpay_order_id,
+          session_id,
+          slot_freed: sessionRow ? sessionRow.slot_id : session.slot_id
+        });
+      }
+
+      // Send Receipt SMS once
+      const vehicle = await db.get('SELECT phone FROM vehicles WHERE plate = ?', session.vehicle_plate);
+      const receiptMsg = `[Smart Parking] Payment of ₹${verifiedAmount} verified via Razorpay (${paymentRecordId}). Slot ${session.slot_id} freed. Gate barrier OPEN. Thank you!`;
       await dispatchSms(session_id, vehicle ? vehicle.phone : '+91 9800000000', 'PAYMENT_RECEIPT', receiptMsg);
 
-      recordAudit('PAYMENT', paymentRecordId, 'RAZORPAY_PAYMENT_VERIFIED', operatorId, 'PENDING_PAYMENT', 'COMPLETED', `Razorpay Order ${razorpay_order_id} Verified`);
+      await recordAudit('PAYMENT', paymentRecordId, 'RAZORPAY_PAYMENT_VERIFIED', operatorId, 'PENDING_PAYMENT', 'COMPLETED', `Razorpay Order ${razorpay_order_id} Verified`);
 
       return sendJson(res, 200, {
         success: true,
@@ -341,21 +480,21 @@ const server = http.createServer(async (req, res) => {
     // API: Slots & Hardware State
     // ----------------------------------------------------
     if (pathname === '/api/slots' && method === 'GET') {
-      const slots = db.prepare(`
+      const slots = await db.all(`
         SELECT s.*, sess.vehicle_plate, sess.entry_time, sess.status as session_status
         FROM slots s
         LEFT JOIN sessions sess ON s.current_session_id = sess.session_id
         ORDER BY s.slot_id ASC
-      `).all();
+      `);
 
       const stats = {
         total: slots.length,
         twoWheelerTotal: slots.filter(s => s.category === '2W').length,
-        twoWheelerOccupied: slots.filter(s => s.category === '2W' && s.is_occupied).length,
+        twoWheelerOccupied: slots.filter(s => s.category === '2W' && (s.is_occupied === 1 || s.is_occupied === true)).length,
         fourWheelerTotal: slots.filter(s => s.category === '4W').length,
-        fourWheelerOccupied: slots.filter(s => s.category === '4W' && s.is_occupied).length,
-        totalOccupied: slots.filter(s => s.is_occupied).length,
-        totalVacant: slots.filter(s => !s.is_occupied).length
+        fourWheelerOccupied: slots.filter(s => s.category === '4W' && (s.is_occupied === 1 || s.is_occupied === true)).length,
+        totalOccupied: slots.filter(s => s.is_occupied === 1 || s.is_occupied === true).length,
+        totalVacant: slots.filter(s => s.is_occupied === 0 || s.is_occupied === false).length
       };
 
       return sendJson(res, 200, { success: true, stats, slots });
@@ -365,12 +504,12 @@ const server = http.createServer(async (req, res) => {
     if (pathname.match(/^\/api\/slots\/([^/]+)\/sensor-toggle$/) && method === 'POST') {
       const slotId = pathname.split('/')[3];
       const body = await parseRequestBody(req);
-      const slot = db.prepare('SELECT * FROM slots WHERE slot_id = ?').get(slotId);
+      const slot = await db.get('SELECT * FROM slots WHERE slot_id = ?', slotId);
       if (!slot) return sendJson(res, 404, { success: false, error: 'Slot not found' });
 
       const newSensorStatus = body.sensor_status || (slot.sensor_status === 'ONLINE' ? 'TRIGGERED' : 'ONLINE');
-      db.prepare('UPDATE slots SET sensor_status = ? WHERE slot_id = ?').run(newSensorStatus, slotId);
-      recordAudit('SLOT', slotId, 'SENSOR_STATE_CHANGE', operatorId, slot.sensor_status, newSensorStatus, 'Hardware IoT Simulator');
+      await db.run('UPDATE slots SET sensor_status = ? WHERE slot_id = ?', newSensorStatus, slotId);
+      await recordAudit('SLOT', slotId, 'SENSOR_STATE_CHANGE', operatorId, slot.sensor_status, newSensorStatus, 'Hardware IoT Simulator');
 
       return sendJson(res, 200, { success: true, slotId, sensorStatus: newSensorStatus });
     }
@@ -401,12 +540,12 @@ const server = http.createServer(async (req, res) => {
       const rawPlate = pathname.replace('/api/vehicles/lookup/', '');
       const vahanResult = await queryMastersIndiaVahan(rawPlate);
 
-      // Also check local database for existing violation history
-      const localRecord = db.prepare('SELECT * FROM vehicles WHERE plate = ?').get(normalizePlate(rawPlate));
+      // Check local database for existing violation history
+      const localRecord = await db.get('SELECT * FROM vehicles WHERE plate = ?', normalizePlate(rawPlate));
       if (localRecord && vahanResult.data) {
-        vahanResult.data.hasPendingFine = !!localRecord.has_pending_fine;
+        vahanResult.data.hasPendingFine = Boolean(localRecord.has_pending_fine);
         vahanResult.data.pendingFineAmount = localRecord.pending_fine_amount;
-        vahanResult.data.isBanned = !!localRecord.is_banned;
+        vahanResult.data.isBanned = Boolean(localRecord.is_banned);
         vahanResult.data.banUntil = localRecord.ban_until;
       }
 
@@ -445,8 +584,8 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // Check if vehicle is banned in local DB
-      let vehicle = db.prepare('SELECT * FROM vehicles WHERE plate = ?').get(normalizedPlate);
+      // Check if vehicle is banned in DB
+      let vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', normalizedPlate);
       if (!vehicle) {
         const vData = vahanCheck.data || {};
         const assignedCategory = body.category || vData.category || '4W';
@@ -455,10 +594,10 @@ const server = http.createServer(async (req, res) => {
         const assignedModel = body.make_model || vData.makeModel || 'Standard Vehicle';
         const assignedColor = vData.color || 'Standard';
 
-        db.prepare(`
+        await db.run(`
           INSERT INTO vehicles (plate, category, owner_name, phone, make_model, color, rc_status, is_banned, ban_until, has_pending_fine, pending_fine_amount, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
+        `,
           normalizedPlate,
           assignedCategory,
           assignedOwner,
@@ -467,24 +606,24 @@ const server = http.createServer(async (req, res) => {
           assignedColor,
           vData.rcStatus || 'ACTIVE',
           vData.isBanned ? 1 : 0,
-          vData.banUntil,
+          vData.banUntil || null,
           vData.hasPendingFine ? 1 : 0,
           vData.pendingFineAmount || 0,
           new Date().toISOString()
         );
-        vehicle = db.prepare('SELECT * FROM vehicles WHERE plate = ?').get(normalizedPlate);
+        vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', normalizedPlate);
       } else {
-        // Vehicle already existed: update phone, owner, make/model if attendant entered fresh details
+        // Vehicle already existed: update details if fresh data provided
         if (body.phone || body.owner_name || body.make_model || body.category) {
-          db.prepare(`
+          await db.run(`
             UPDATE vehicles
             SET phone = COALESCE(?, phone),
                 owner_name = COALESCE(?, owner_name),
                 make_model = COALESCE(?, make_model),
                 category = COALESCE(?, category)
             WHERE plate = ?
-          `).run(body.phone || null, body.owner_name || null, body.make_model || null, body.category || null, normalizedPlate);
-          vehicle = db.prepare('SELECT * FROM vehicles WHERE plate = ?').get(normalizedPlate);
+          `, body.phone || null, body.owner_name || null, body.make_model || null, body.category || null, normalizedPlate);
+          vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', normalizedPlate);
         }
       }
 
@@ -492,8 +631,8 @@ const server = http.createServer(async (req, res) => {
       if (vehicle.is_banned) {
         if (vehicle.ban_until && new Date(vehicle.ban_until) <= new Date()) {
           // Ban has expired, lift it
-          db.prepare('UPDATE vehicles SET is_banned = 0, ban_until = NULL WHERE plate = ?').run(normalizedPlate);
-          recordAudit('VEHICLE', normalizedPlate, 'BAN_EXPIRED', 'SYSTEM', 'BANNED', 'CLEARED', '10-day ban period ended');
+          await db.run('UPDATE vehicles SET is_banned = 0, ban_until = NULL WHERE plate = ?', normalizedPlate);
+          await recordAudit('VEHICLE', normalizedPlate, 'BAN_EXPIRED', 'SYSTEM', 'BANNED', 'CLEARED', '10-day ban period ended');
         } else {
           return sendJson(res, 403, {
             success: false,
@@ -503,7 +642,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       // Check for active duplicate session
-      const existingActive = db.prepare("SELECT * FROM sessions WHERE vehicle_plate = ? AND status = 'ACTIVE'").get(normalizedPlate);
+      const existingActive = await db.get("SELECT * FROM sessions WHERE vehicle_plate = ? AND status = 'ACTIVE'", normalizedPlate);
       if (existingActive) {
         return sendJson(res, 409, {
           success: false,
@@ -511,41 +650,60 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // Allocate slot
+      // Allocate slot atomically to prevent concurrent double-booking
       const requestedCategory = body.category || vehicle.category || '4W';
-      let targetSlot = null;
-
-      if (body.slot_id) {
-        targetSlot = db.prepare('SELECT * FROM slots WHERE slot_id = ? AND is_occupied = 0').get(body.slot_id);
-      } else {
-        targetSlot = db.prepare('SELECT * FROM slots WHERE category = ? AND is_occupied = 0 ORDER BY slot_id ASC LIMIT 1').get(requestedCategory);
-      }
-
-      if (!targetSlot) {
-        return sendJson(res, 422, {
-          success: false,
-          error: `No vacant slots available for category ${requestedCategory}. Please wait for a departing vehicle.`
-        });
-      }
-
-      // Generate Session
       const sessionId = 'SES-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + Math.random().toString(36).substring(2, 6).toUpperCase();
       const entryTime = body.entry_time || new Date().toISOString();
+      let targetSlot = null;
 
-      db.prepare(`
-        INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
-        VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
-      `).run(sessionId, normalizedPlate, targetSlot.slot_id, requestedCategory, entryTime, DEFAULT_TARIFF.version, operatorId, new Date().toISOString());
+      try {
+        await db.transaction(async (tx) => {
+          let candidateSlot = null;
+          if (body.slot_id) {
+            candidateSlot = await tx.get('SELECT * FROM slots WHERE slot_id = ? AND is_occupied = 0', body.slot_id);
+          } else {
+            candidateSlot = await tx.get('SELECT * FROM slots WHERE category = ? AND is_occupied = 0 ORDER BY slot_id ASC LIMIT 1', requestedCategory);
+          }
 
-      // Mark slot occupied
-      db.prepare('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?').run(sessionId, targetSlot.slot_id);
+          if (!candidateSlot) {
+            const err = new Error(`No vacant slots available for category ${requestedCategory}. Please wait for a departing vehicle.`);
+            err.statusCode = 422;
+            throw err;
+          }
+
+          // Atomic conditional update to lock slot
+          const updateResult = await tx.run(
+            'UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ? AND is_occupied = 0',
+            sessionId, candidateSlot.slot_id
+          );
+
+          const affected = updateResult ? (updateResult.changes || updateResult.rowCount || 0) : 0;
+          if (affected !== 1) {
+            const err = new Error(`Slot ${candidateSlot.slot_id} was claimed concurrently. Please retry.`);
+            err.statusCode = 409;
+            throw err;
+          }
+
+          await tx.run(`
+            INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+            VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+          `, sessionId, normalizedPlate, candidateSlot.slot_id, requestedCategory, entryTime, DEFAULT_TARIFF.version, operatorId, new Date().toISOString());
+
+          targetSlot = candidateSlot;
+        });
+      } catch (allocErr) {
+        if (allocErr.statusCode) {
+          return sendJson(res, allocErr.statusCode, { success: false, error: allocErr.message });
+        }
+        throw allocErr;
+      }
 
       // Store Evidence
       const evidenceId = 'EVD-' + Date.now();
-      db.prepare(`
+      await db.run(`
         INSERT INTO evidence (evidence_id, session_id, capture_type, image_data, ocr_raw, ocr_confidence, manual_correction, corrected_by_operator_id, notes, timestamp)
         VALUES (?, ?, 'ENTRY_FRONT', ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      `,
         evidenceId,
         sessionId,
         body.image_data || 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="300" height="80"><rect width="300" height="80" fill="%23f3f4f6"/><text x="150" y="48" font-size="28" font-weight="bold" text-anchor="middle" fill="%23111827">' + normalizedPlate + '</text></svg>',
@@ -558,7 +716,7 @@ const server = http.createServer(async (req, res) => {
       );
 
       // Audit log
-      recordAudit('SESSION', sessionId, 'ENTRY_RECORDED', operatorId, null, { plate: normalizedPlate, slot: targetSlot.slot_id, vahanVerified: vahanCheck.exists }, 'Vehicle entry logged');
+      await recordAudit('SESSION', sessionId, 'ENTRY_RECORDED', operatorId, null, { plate: normalizedPlate, slot: targetSlot.slot_id, vahanVerified: vahanCheck.exists }, 'Vehicle entry logged');
 
       // Dispatch Entry Welcome SMS via Gateway to vehicle owner
       const smsPhone = body.phone || vehicle.phone;
@@ -587,19 +745,19 @@ const server = http.createServer(async (req, res) => {
     // API: Active Sessions & Real-Time Bill Estimate
     // ----------------------------------------------------
     if (pathname === '/api/sessions/active' && method === 'GET') {
-      const activeSessions = db.prepare(`
+      const activeSessions = await db.all(`
         SELECT s.*, v.owner_name, v.phone, v.make_model, v.has_pending_fine, v.pending_fine_amount, v.is_banned
         FROM sessions s
         JOIN vehicles v ON s.vehicle_plate = v.plate
         WHERE s.status = 'ACTIVE'
         ORDER BY s.entry_time DESC
-      `).all();
+      `);
 
       const now = Date.now();
       const enriched = activeSessions.map(sess => {
         const entryMs = new Date(sess.entry_time).getTime();
         const durationSeconds = Math.max(0, Math.floor((now - entryMs) / 1000));
-        const chargeInfo = calculateParkingCharge(durationSeconds, !!sess.has_pending_fine, sess.category);
+        const chargeInfo = calculateParkingCharge(durationSeconds, Boolean(sess.has_pending_fine), sess.category);
         const reminderInfo = checkFiveMinuteReminder(durationSeconds);
 
         return {
@@ -622,7 +780,12 @@ const server = http.createServer(async (req, res) => {
     if (pathname.match(/^\/api\/sessions\/([^/]+)\/exit$/) && method === 'POST') {
       const sessionId = pathname.split('/')[3];
       const body = await parseRequestBody(req);
-      const session = db.prepare('SELECT s.*, v.phone, v.has_pending_fine, v.owner_name FROM sessions s JOIN vehicles v ON s.vehicle_plate = v.plate WHERE s.session_id = ?').get(sessionId);
+      const session = await db.get(`
+        SELECT s.*, v.phone, v.has_pending_fine, v.owner_name
+        FROM sessions s
+        JOIN vehicles v ON s.vehicle_plate = v.plate
+        WHERE s.session_id = ?
+      `, sessionId);
 
       if (!session) return sendJson(res, 404, { success: false, error: 'Session not found' });
       if (session.status !== 'ACTIVE') {
@@ -633,7 +796,7 @@ const server = http.createServer(async (req, res) => {
       const durationSeconds = Math.max(0, Math.floor((new Date(exitTime).getTime() - new Date(session.entry_time).getTime()) / 1000));
 
       // Calculate charge using Billing Engine
-      const billing = calculateParkingCharge(durationSeconds, !!session.has_pending_fine, session.category);
+      const billing = calculateParkingCharge(durationSeconds, Boolean(session.has_pending_fine), session.category);
 
       // If duration exceeds 180 min, apply 10-day parking ban
       let banApplied = false;
@@ -641,12 +804,12 @@ const server = http.createServer(async (req, res) => {
       if (billing.appliesBan) {
         banApplied = true;
         banUntil = new Date(Date.now() + 10 * 24 * 3600 * 1000).toISOString();
-        db.prepare('UPDATE vehicles SET is_banned = 1, ban_until = ? WHERE plate = ?').run(banUntil, session.vehicle_plate);
-        recordAudit('VEHICLE', session.vehicle_plate, 'BAN_APPLIED', operatorId, 'ACTIVE', 'BANNED_10_DAYS', 'Parked >180 minutes violation');
+        await db.run('UPDATE vehicles SET is_banned = 1, ban_until = ? WHERE plate = ?', banUntil, session.vehicle_plate);
+        await recordAudit('VEHICLE', session.vehicle_plate, 'BAN_APPLIED', operatorId, 'ACTIVE', 'BANNED_10_DAYS', 'Parked >180 minutes violation');
       }
 
       // Update session status to PENDING_PAYMENT
-      db.prepare(`
+      await db.run(`
         UPDATE sessions
         SET exit_time = ?,
             duration_seconds = ?,
@@ -659,25 +822,25 @@ const server = http.createServer(async (req, res) => {
             status = 'PENDING_PAYMENT',
             operator_exit_id = ?
         WHERE session_id = ?
-      `).run(
+      `,
         exitTime,
         durationSeconds,
         billing.tierLabel,
-        billing.basicCharge,
-        session.has_pending_fine ? 50 : 0,
-        billing.basicCharge,
-        billing.agencyShare,
-        billing.facilityShare,
+        toCurrency(billing.basicCharge),
+        session.has_pending_fine ? toCurrency(50) : toCurrency(0),
+        toCurrency(toCurrency(billing.basicCharge) + (session.has_pending_fine ? toCurrency(50) : toCurrency(0))),
+        toCurrency(billing.agencyShare),
+        toCurrency(billing.facilityShare),
         operatorId,
         sessionId
       );
 
       // Record Exit Evidence (Rear Plate Photo)
       const evidenceId = 'EVD-' + Date.now();
-      db.prepare(`
+      await db.run(`
         INSERT INTO evidence (evidence_id, session_id, capture_type, image_data, ocr_raw, ocr_confidence, manual_correction, corrected_by_operator_id, notes, timestamp)
         VALUES (?, ?, 'EXIT_REAR', ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      `,
         evidenceId,
         sessionId,
         body.image_data || 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="300" height="80"><rect width="300" height="80" fill="%23e5e7eb"/><text x="150" y="48" font-size="28" font-weight="bold" text-anchor="middle" fill="%231f2937">' + session.vehicle_plate + ' (EXIT)</text></svg>',
@@ -690,13 +853,15 @@ const server = http.createServer(async (req, res) => {
       );
 
       // Generate payment link
-      const paymentLink = `http://${req.headers.host || 'localhost:3000'}/pay/${sessionId}`;
+      const host = req.headers.host || 'localhost:3000';
+      const protocol = req.headers['x-forwarded-proto'] || 'http';
+      const paymentLink = `${protocol}://${host}/pay/${sessionId}`;
       
       // Dispatch Payment Link SMS to customer via SMS Gateway
       const smsBody = `[Smart Parking] Exit recorded for ${session.vehicle_plate}. Duration: ${billing.durationFormatted}. Total Charge: ₹${billing.basicCharge}. Pay securely online at: ${paymentLink} (Ref: ${sessionId}).`;
       const smsId = await dispatchSms(sessionId, session.phone, 'PAYMENT_LINK', smsBody);
 
-      recordAudit('SESSION', sessionId, 'EXIT_RECORDED', operatorId, 'ACTIVE', 'PENDING_PAYMENT', `Bill: ₹${billing.basicCharge}`);
+      await recordAudit('SESSION', sessionId, 'EXIT_RECORDED', operatorId, 'ACTIVE', 'PENDING_PAYMENT', `Bill: ₹${billing.basicCharge}`);
 
       return sendJson(res, 200, {
         success: true,
@@ -720,7 +885,12 @@ const server = http.createServer(async (req, res) => {
     // ----------------------------------------------------
     if (pathname.match(/^\/api\/payments\/([^/]+)\/checkout$/) && method === 'GET') {
       const sessionId = pathname.split('/')[3];
-      const session = db.prepare('SELECT s.*, v.owner_name, v.phone, v.make_model FROM sessions s JOIN vehicles v ON s.vehicle_plate = v.plate WHERE s.session_id = ?').get(sessionId);
+      const session = await db.get(`
+        SELECT s.*, v.owner_name, v.phone, v.make_model
+        FROM sessions s
+        JOIN vehicles v ON s.vehicle_plate = v.plate
+        WHERE s.session_id = ?
+      `, sessionId);
 
       if (!session) return sendJson(res, 404, { success: false, error: 'Session not found' });
 
@@ -748,7 +918,7 @@ const server = http.createServer(async (req, res) => {
       const body = await parseRequestBody(req);
       const { session_id, payment_id, method: payMethod, provider_ref } = body;
 
-      const session = db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(session_id);
+      const session = await db.get('SELECT * FROM sessions WHERE session_id = ?', session_id);
       if (!session) return sendJson(res, 404, { success: false, error: 'Session not found' });
 
       const paymentRecordId = payment_id || ('PAY-' + Date.now());
@@ -756,10 +926,10 @@ const server = http.createServer(async (req, res) => {
       const now = new Date().toISOString();
 
       // Record verified payment
-      db.prepare(`
+      await db.run(`
         INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
         VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, 'VERIFIED', ?)
-      `).run(
+      `,
         paymentRecordId,
         session_id,
         session.vehicle_plate,
@@ -771,20 +941,20 @@ const server = http.createServer(async (req, res) => {
       );
 
       // Update session to COMPLETED
-      db.prepare("UPDATE sessions SET status = 'COMPLETED' WHERE session_id = ?").run(session_id);
+      await db.run("UPDATE sessions SET status = 'COMPLETED' WHERE session_id = ?", session_id);
 
       // Free the allocated slot
-      db.prepare('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?').run(session.slot_id);
+      await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', session.slot_id);
 
       // Clear any pending fine flag on vehicle
-      db.prepare('UPDATE vehicles SET has_pending_fine = 0, pending_fine_amount = 0 WHERE plate = ?').run(session.vehicle_plate);
+      await db.run('UPDATE vehicles SET has_pending_fine = 0, pending_fine_amount = 0 WHERE plate = ?', session.vehicle_plate);
 
       // Dispatch Payment Success SMS Receipt via Gateway
-      const vehicle = db.prepare('SELECT phone FROM vehicles WHERE plate = ?').get(session.vehicle_plate);
+      const vehicle = await db.get('SELECT phone FROM vehicles WHERE plate = ?', session.vehicle_plate);
       const receiptMsg = `[Smart Parking] Payment Received: ₹${session.total_amount} for ${session.vehicle_plate} (Txn: ${txnRef}). Parking completed. Slot ${session.slot_id} freed. Gate OPEN. Thank you!`;
       await dispatchSms(session_id, vehicle ? vehicle.phone : '+91 9800000000', 'PAYMENT_RECEIPT', receiptMsg);
 
-      recordAudit('PAYMENT', paymentRecordId, 'PAYMENT_CONFIRMED', operatorId, 'PENDING_PAYMENT', 'COMPLETED', `Amount ₹${session.total_amount} via ${payMethod || 'UPI_QR'}`);
+      await recordAudit('PAYMENT', paymentRecordId, 'PAYMENT_CONFIRMED', operatorId, 'PENDING_PAYMENT', 'COMPLETED', `Amount ₹${session.total_amount} via ${payMethod || 'UPI_QR'}`);
 
       return sendJson(res, 200, {
         success: true,
@@ -800,40 +970,40 @@ const server = http.createServer(async (req, res) => {
     // API: Exceptions & End-of-Day Clearance (11:59 PM)
     // ----------------------------------------------------
     if (pathname === '/api/exceptions' && method === 'GET') {
-      const unpaidSessions = db.prepare(`
+      const unpaidSessions = await db.all(`
         SELECT s.*, v.owner_name, v.phone
         FROM sessions s
         JOIN vehicles v ON s.vehicle_plate = v.plate
         WHERE s.status = 'PENDING_PAYMENT'
         ORDER BY s.exit_time DESC
-      `).all();
+      `);
 
       const now = Date.now();
-      const allActive = db.prepare(`
+      const allActive = await db.all(`
         SELECT s.*, v.owner_name, v.phone
         FROM sessions s
         JOIN vehicles v ON s.vehicle_plate = v.plate
         WHERE s.status = 'ACTIVE'
-      `).all();
+      `);
 
       const missingExitSessions = allActive.filter(s => {
         const durationSec = (now - new Date(s.entry_time).getTime()) / 1000;
         return durationSec >= 4 * 3600;
       });
 
-      const bannedVehicles = db.prepare('SELECT * FROM vehicles WHERE is_banned = 1').all();
-      const overdueSessions = db.prepare(`
+      const bannedVehicles = await db.all('SELECT * FROM vehicles WHERE is_banned = 1');
+      const overdueSessions = await db.all(`
         SELECT s.*, v.owner_name, v.phone
         FROM sessions s
         JOIN vehicles v ON s.vehicle_plate = v.plate
         WHERE s.status = 'OVERDUE'
-      `).all();
-      const towedSessions = db.prepare(`
+      `);
+      const towedSessions = await db.all(`
         SELECT s.*, v.owner_name, v.phone
         FROM sessions s
         JOIN vehicles v ON s.vehicle_plate = v.plate
         WHERE s.status = 'TOWED'
-      `).all();
+      `);
 
       return sendJson(res, 200, {
         success: true,
@@ -847,32 +1017,39 @@ const server = http.createServer(async (req, res) => {
 
     // Trigger ₹100/day Late Payment Fine
     if (pathname === '/api/exceptions/apply-daily-fine' && method === 'POST') {
-      const unpaid = db.prepare("SELECT * FROM sessions WHERE status = 'PENDING_PAYMENT' OR status = 'OVERDUE'").all();
+      const auth = verifyAdminAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
+
+      const unpaid = await db.all("SELECT * FROM sessions WHERE status = 'PENDING_PAYMENT' OR status = 'OVERDUE'");
       let updatedCount = 0;
 
       for (const s of unpaid) {
         const days = 1;
-        const additionalFine = calculateOverdueFine(days);
-        const newFine = (s.fine_amount || 0) + additionalFine;
-        const newTotal = (s.basic_amount || 0) + newFine;
+        const additionalFine = toCurrency(calculateOverdueFine(days));
+        const currentFine = toCurrency(s.fine_amount);
+        const currentBasic = toCurrency(s.basic_amount);
+        const newFine = toCurrency(currentFine + additionalFine);
+        const newTotal = toCurrency(currentBasic + newFine);
 
-        db.prepare(`
+        await db.run(`
           UPDATE sessions
           SET fine_amount = ?, total_amount = ?, status = 'OVERDUE'
           WHERE session_id = ?
-        `).run(newFine, newTotal, s.session_id);
+        `, newFine, newTotal, s.session_id);
 
         const banDate = new Date(Date.now() + 10 * 24 * 3600 * 1000).toISOString();
-        db.prepare('UPDATE vehicles SET is_banned = 1, ban_until = ?, has_pending_fine = 1, pending_fine_amount = ? WHERE plate = ?')
-          .run(banDate, newFine, s.vehicle_plate);
+        await db.run('UPDATE vehicles SET is_banned = 1, ban_until = ?, has_pending_fine = 1, pending_fine_amount = ? WHERE plate = ?',
+          banDate, newFine, s.vehicle_plate);
 
-        const vehicle = db.prepare('SELECT phone FROM vehicles WHERE plate = ?').get(s.vehicle_plate);
+        const vehicle = await db.get('SELECT phone FROM vehicles WHERE plate = ?', s.vehicle_plate);
         if (vehicle) {
           const alertMsg = `[Smart Parking Notice] Unpaid fee for ${s.vehicle_plate}. ₹${additionalFine} late fine added. Total: ₹${newTotal}. Vehicle banned till payment + 10 days.`;
           await dispatchSms(s.session_id, vehicle.phone, 'OVERDUE_ALERT', alertMsg);
         }
 
-        recordAudit('SESSION', s.session_id, 'DAILY_LATE_FINE_APPLIED', operatorId, s.fine_amount, newFine, 'Late-payment rule: ₹100/day');
+        await recordAudit('SESSION', s.session_id, 'DAILY_LATE_FINE_APPLIED', operatorId, s.fine_amount, newFine, 'Late-payment rule: ₹100/day');
         updatedCount++;
       }
 
@@ -881,18 +1058,28 @@ const server = http.createServer(async (req, res) => {
 
     // End-of-Day (11:59 PM) Clearance Routine
     if (pathname === '/api/exceptions/end-of-day-clearance' && method === 'POST') {
+      const auth = verifyAdminAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
+
       const now = new Date();
       const clearanceTimestamp = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 0).toISOString();
 
-      const activeSessions = db.prepare("SELECT s.*, v.phone FROM sessions s JOIN vehicles v ON s.vehicle_plate = v.plate WHERE s.status = 'ACTIVE'").all();
+      const activeSessions = await db.all("SELECT s.*, v.phone FROM sessions s JOIN vehicles v ON s.vehicle_plate = v.plate WHERE s.status = 'ACTIVE'");
       const towedList = [];
 
       for (const s of activeSessions) {
         const durationSeconds = Math.max(0, Math.floor((new Date(clearanceTimestamp).getTime() - new Date(s.entry_time).getTime()) / 1000));
         const charge = calculateParkingCharge(durationSeconds, true, s.category);
+        const basicAmt = toCurrency(charge.basicCharge);
+        const fineAmt = toCurrency(500);
+        const totalFee = toCurrency(basicAmt + fineAmt);
+        const agencyShare = toCurrency(charge.agencyShare);
+        const facilityShare = toCurrency(charge.facilityShare);
 
         const banUntil = new Date(Date.now() + 10 * 24 * 3600 * 1000).toISOString();
-        db.prepare(`
+        await db.run(`
           UPDATE sessions
           SET exit_time = ?,
               duration_seconds = ?,
@@ -903,21 +1090,21 @@ const server = http.createServer(async (req, res) => {
               agency_share = ?,
               facility_share = ?
           WHERE session_id = ?
-        `).run(clearanceTimestamp, durationSeconds, charge.basicCharge, 500, charge.basicCharge + 500, charge.agencyShare, charge.facilityShare, s.session_id);
+        `, clearanceTimestamp, durationSeconds, basicAmt, fineAmt, totalFee, agencyShare, facilityShare, s.session_id);
 
-        db.prepare('UPDATE vehicles SET is_banned = 1, ban_until = ?, has_pending_fine = 1, pending_fine_amount = ? WHERE plate = ?')
-          .run(banUntil, 500, s.vehicle_plate);
+        await db.run('UPDATE vehicles SET is_banned = 1, ban_until = ?, has_pending_fine = 1, pending_fine_amount = ? WHERE plate = ?',
+          banUntil, fineAmt, s.vehicle_plate);
 
-        db.prepare('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?').run(s.slot_id);
+        await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', s.slot_id);
 
-        const towMsg = `[Smart Parking URGENT] Vehicle ${s.vehicle_plate} uncleared at 11:59 PM has been TOWED to municipal impound lot. Fine: ₹${charge.basicCharge + 500}. Contact parking authority.`;
+        const towMsg = `[Smart Parking URGENT] Vehicle ${s.vehicle_plate} uncleared at 11:59 PM has been TOWED to municipal impound lot. Fine: ₹${totalFee}. Contact parking authority.`;
         await dispatchSms(s.session_id, s.phone, 'TOWING_NOTICE', towMsg);
 
-        recordAudit('SESSION', s.session_id, 'END_OF_DAY_TOWED', operatorId, 'ACTIVE', 'TOWED', '11:59 PM slot clearance routine');
-        towedList.push({ plate: s.vehicle_plate, slot: s.slot_id, fine: charge.basicCharge + 500 });
+        await recordAudit('SESSION', s.session_id, 'END_OF_DAY_TOWED', operatorId, 'ACTIVE', 'TOWED', '11:59 PM slot clearance routine');
+        towedList.push({ plate: s.vehicle_plate, slot: s.slot_id, fine: totalFee });
       }
 
-      db.prepare("UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE is_occupied = 0").run();
+      await db.run("UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE is_occupied = 0");
 
       return sendJson(res, 200, {
         success: true,
@@ -930,25 +1117,35 @@ const server = http.createServer(async (req, res) => {
 
     // Manual Tow Action
     if (pathname.match(/^\/api\/exceptions\/([^/]+)\/tow$/) && method === 'POST') {
+      const auth = verifyAdminAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
+
       const sessionId = pathname.split('/')[3];
-      const session = db.prepare('SELECT s.*, v.phone FROM sessions s JOIN vehicles v ON s.vehicle_plate = v.plate WHERE s.session_id = ?').get(sessionId);
+      const session = await db.get('SELECT s.*, v.phone FROM sessions s JOIN vehicles v ON s.vehicle_plate = v.plate WHERE s.session_id = ?', sessionId);
       if (!session) return sendJson(res, 404, { success: false, error: 'Session not found' });
 
-      db.prepare("UPDATE sessions SET status = 'TOWED' WHERE session_id = ?").run(sessionId);
-      db.prepare('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?').run(session.slot_id);
-      db.prepare('UPDATE vehicles SET is_banned = 1 WHERE plate = ?').run(session.vehicle_plate);
+      await db.run("UPDATE sessions SET status = 'TOWED' WHERE session_id = ?", sessionId);
+      await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', session.slot_id);
+      await db.run('UPDATE vehicles SET is_banned = 1 WHERE plate = ?', session.vehicle_plate);
 
       await dispatchSms(sessionId, session.phone, 'TOWING_NOTICE', `[Smart Parking] Vehicle ${session.vehicle_plate} ordered for towing by enforcement officer.`);
-      recordAudit('SESSION', sessionId, 'MANUAL_TOW', operatorId, session.status, 'TOWED', 'Enforcement Officer Order');
+      await recordAudit('SESSION', sessionId, 'MANUAL_TOW', operatorId, session.status, 'TOWED', 'Enforcement Officer Order');
 
       return sendJson(res, 200, { success: true, message: `Vehicle ${session.vehicle_plate} marked as TOWED.` });
     }
 
     // Lift Parking Ban
     if (pathname.match(/^\/api\/exceptions\/([^/]+)\/lift-ban$/) && method === 'POST') {
+      const auth = verifyAdminAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
+
       const plate = normalizePlate(pathname.split('/')[3]);
-      db.prepare('UPDATE vehicles SET is_banned = 0, ban_until = NULL, has_pending_fine = 0, pending_fine_amount = 0 WHERE plate = ?').run(plate);
-      recordAudit('VEHICLE', plate, 'BAN_LIFTED', operatorId, 'BANNED', 'CLEARED', 'Authorized staff clearance');
+      await db.run('UPDATE vehicles SET is_banned = 0, ban_until = NULL, has_pending_fine = 0, pending_fine_amount = 0 WHERE plate = ?', plate);
+      await recordAudit('VEHICLE', plate, 'BAN_LIFTED', operatorId, 'BANNED', 'CLEARED', 'Authorized staff clearance');
       return sendJson(res, 200, { success: true, message: `Ban lifted for vehicle ${plate}.` });
     }
 
@@ -956,18 +1153,18 @@ const server = http.createServer(async (req, res) => {
     // API: Notifications & SMS Outbox
     // ----------------------------------------------------
     if (pathname === '/api/notifications' && method === 'GET') {
-      const notifs = db.prepare('SELECT * FROM notifications ORDER BY scheduled_time DESC LIMIT 100').all();
+      const notifs = await db.all('SELECT * FROM notifications ORDER BY scheduled_time DESC LIMIT 100');
       return sendJson(res, 200, { success: true, notifications: notifs });
     }
 
     if (pathname.match(/^\/api\/notifications\/([^/]+)\/retry$/) && method === 'POST') {
       const notifId = pathname.split('/')[3];
-      const notif = db.prepare('SELECT * FROM notifications WHERE notification_id = ?').get(notifId);
+      const notif = await db.get('SELECT * FROM notifications WHERE notification_id = ?', notifId);
       if (!notif) return sendJson(res, 404, { success: false, error: 'Notification not found' });
 
       await sendSmsViaGateway(notif.session_id, notif.recipient_phone, notif.message_type, notif.message_body);
-      db.prepare('UPDATE notifications SET status = ?, sent_time = ?, retry_count = retry_count + 1 WHERE notification_id = ?')
-        .run('SENT', new Date().toISOString(), notifId);
+      await db.run('UPDATE notifications SET status = ?, sent_time = ?, retry_count = retry_count + 1 WHERE notification_id = ?',
+        'SENT', new Date().toISOString(), notifId);
 
       return sendJson(res, 200, { success: true, message: 'SMS re-dispatched successfully.' });
     }
@@ -976,14 +1173,14 @@ const server = http.createServer(async (req, res) => {
     // API: Tariff & Boundary Test Runner
     // ----------------------------------------------------
     if (pathname === '/api/tariff' && method === 'GET') {
-      const row = db.prepare("SELECT config_value FROM tariff_configs WHERE config_key = 'active_tariff'").get();
+      const row = await db.get("SELECT config_value FROM tariff_configs WHERE config_key = 'active_tariff'");
       const tariff = row ? JSON.parse(row.config_value) : DEFAULT_TARIFF;
       return sendJson(res, 200, { success: true, tariff });
     }
 
     if (pathname === '/api/tariff/test-boundary' && method === 'POST') {
       const testCases = [
-        { seconds: 14 * 60 + 59, label: '14:59 (Just before 15m)', hasPendingFine: false, expectedCharge: 0, expectedBan: false },
+        { seconds: 14 * 60 + 59, label: '14:59 (< 15 min - Nil)', hasPendingFine: false, expectedCharge: 0, expectedBan: false },
         { seconds: 14 * 60 + 59, label: '14:59 (With pending fine)', hasPendingFine: true, expectedCharge: 50, expectedBan: false },
         { seconds: 15 * 60, label: '15:00 (Exact 15m threshold)', hasPendingFine: false, expectedCharge: 100, expectedBan: false },
         { seconds: 15 * 60, label: '15:00 (With pending fine)', hasPendingFine: true, expectedCharge: 200, expectedBan: false },
@@ -1021,21 +1218,25 @@ const server = http.createServer(async (req, res) => {
     // API: Financial Reports & Agency 10% Share
     // ----------------------------------------------------
     if (pathname === '/api/reports/daily' && method === 'GET') {
-      const totalSessions = db.prepare('SELECT COUNT(*) as count FROM sessions').get().count;
-      const completedSessions = db.prepare("SELECT COUNT(*) as count FROM sessions WHERE status = 'COMPLETED'").get().count;
-      const revenue = db.prepare("SELECT SUM(total_amount) as total, SUM(agency_share) as agency, SUM(facility_share) as facility, SUM(fine_amount) as fines FROM sessions WHERE status = 'COMPLETED'").get();
-      const pendingRevenue = db.prepare("SELECT SUM(total_amount) as pending FROM sessions WHERE status IN ('PENDING_PAYMENT', 'OVERDUE')").get();
+      const totalSessionsRow = await db.get('SELECT COUNT(*) as count FROM sessions');
+      const totalSessions = parseInt(totalSessionsRow ? totalSessionsRow.count : 0, 10);
+
+      const completedSessionsRow = await db.get("SELECT COUNT(*) as count FROM sessions WHERE status = 'COMPLETED'");
+      const completedSessions = parseInt(completedSessionsRow ? completedSessionsRow.count : 0, 10);
+
+      const revenue = await db.get("SELECT SUM(total_amount) as total, SUM(agency_share) as agency, SUM(facility_share) as facility, SUM(fine_amount) as fines FROM sessions WHERE status = 'COMPLETED'");
+      const pendingRevenue = await db.get("SELECT SUM(total_amount) as pending FROM sessions WHERE status IN ('PENDING_PAYMENT', 'OVERDUE')");
 
       return sendJson(res, 200, {
         success: true,
         summary: {
           totalSessions,
           completedSessions,
-          totalRevenueCollected: revenue.total || 0,
-          agencyShare10Percent: revenue.agency || 0,
-          collegeFacilityShare90Percent: revenue.facility || 0,
-          finesCollected: revenue.fines || 0,
-          pendingReceivables: pendingRevenue.pending || 0
+          totalRevenueCollected: parseFloat(revenue?.total || 0),
+          agencyShare10Percent: parseFloat(revenue?.agency || 0),
+          collegeFacilityShare90Percent: parseFloat(revenue?.facility || 0),
+          finesCollected: parseFloat(revenue?.fines || 0),
+          pendingReceivables: parseFloat(pendingRevenue?.pending || 0)
         }
       });
     }
@@ -1044,7 +1245,7 @@ const server = http.createServer(async (req, res) => {
     // API: Audit Events
     // ----------------------------------------------------
     if (pathname === '/api/audit' && method === 'GET') {
-      const audits = db.prepare('SELECT * FROM audit_events ORDER BY timestamp DESC LIMIT 100').all();
+      const audits = await db.all('SELECT * FROM audit_events ORDER BY timestamp DESC LIMIT 100');
       return sendJson(res, 200, { success: true, audits });
     }
 
@@ -1052,6 +1253,11 @@ const server = http.createServer(async (req, res) => {
     // API: Export Full Database Backup (JSON)
     // ----------------------------------------------------
     if (pathname === '/api/export' && method === 'GET') {
+      const auth = verifyAdminAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
+
       const rawGateways = getApiSettings();
       const maskedGateways = JSON.parse(JSON.stringify(rawGateways));
       if (maskedGateways.vahan?.apiKey) maskedGateways.vahan.apiKey = '••••••••';
@@ -1060,20 +1266,20 @@ const server = http.createServer(async (req, res) => {
 
       const backup = {
         exportedAt: new Date().toISOString(),
-        version: '1.1.0',
-        slots: db.prepare('SELECT * FROM slots').all(),
-        vehicles: db.prepare('SELECT * FROM vehicles').all(),
-        sessions: db.prepare('SELECT * FROM sessions').all(),
-        payments: db.prepare('SELECT * FROM payments').all(),
-        evidence: db.prepare('SELECT * FROM evidence').all(),
-        notifications: db.prepare('SELECT * FROM notifications').all(),
-        audit_events: db.prepare('SELECT * FROM audit_events').all(),
+        version: '1.2.0',
+        slots: await db.all('SELECT * FROM slots'),
+        vehicles: await db.all('SELECT * FROM vehicles'),
+        sessions: await db.all('SELECT * FROM sessions'),
+        payments: await db.all('SELECT * FROM payments'),
+        evidence: await db.all('SELECT * FROM evidence'),
+        notifications: await db.all('SELECT * FROM notifications'),
+        audit_events: await db.all('SELECT * FROM audit_events'),
         gateways: maskedGateways
       };
 
       res.writeHead(200, {
         'Content-Type': 'application/json',
-        'Content-Disposition': `attachment; filename="smart_parking_backup_${Date.now()}.json"`
+        'Content-Disposition': `attachment; filename="epark_backup_${Date.now()}.json"`
       });
       return res.end(JSON.stringify(backup, null, 2));
     }
@@ -1087,22 +1293,90 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ----------------------------------------------------
-    // Static Frontend Assets
+    // Static Frontend Assets (Strict Traversal & Encoding Protection)
     // ----------------------------------------------------
-    let filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname);
-    return serveStatic(req, res, filePath);
+    let safePath;
+    try {
+      safePath = decodeURIComponent(pathname);
+    } catch (_) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('400 Bad Request');
+    }
+
+    if (safePath.includes('\0')) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('400 Bad Request');
+    }
+
+    const relativePath = (safePath === '/' || safePath === '') ? 'index.html' : safePath.replace(/^\/+/, '');
+    const candidatePath = path.resolve(PUBLIC_DIR, relativePath);
+    return serveStatic(req, res, candidatePath);
 
   } catch (err) {
-    console.error('API Error:', err);
-    return sendJson(res, 500, { success: false, error: err.message || 'Internal Server Error' });
+    logger.error('API Error:', err);
+    const isProd = process.env.NODE_ENV === 'production';
+    return sendJson(res, 500, {
+      success: false,
+      error: isProd ? 'An unexpected internal server error occurred.' : err.message
+    });
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`=======================================================`);
-  console.log(` SMART PARKING MANAGEMENT SYSTEM SERVER RUNNING `);
-  console.log(` Local URL: http://localhost:${PORT} `);
-  console.log(` VAHAN API: https://api-platform.mastersindia.co/api/v2/sbt/VAHAN/ `);
-  console.log(` Database: SQLite WAL Persistent Engine `);
-  console.log(`=======================================================`);
-});
+/**
+ * Start HTTP server (binds to Cloud Run host '0.0.0.0' and specified PORT)
+ */
+function startServer(port = PORT, host = '0.0.0.0') {
+  return new Promise((resolve, reject) => {
+    server.listen(port, host, () => {
+      const addr = server.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      logger.info(`=======================================================`);
+      logger.info(` eParkNiyantran SERVER RUNNING (Cloud Run Ready) `);
+      logger.info(` Listening: http://${host}:${actualPort} `);
+      logger.info(` Environment: ${process.env.NODE_ENV || 'development'} `);
+      logger.info(` Database Driver: ${db.isPostgres ? 'Cloud SQL PostgreSQL' : 'SQLite WAL Engine'} `);
+      logger.info(`=======================================================`);
+      resolve(server);
+    });
+    server.once('error', reject);
+  });
+}
+
+// Auto-start when invoked directly from command line
+if (require.main === module) {
+  startServer(PORT, '0.0.0.0').catch(err => {
+    logger.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+// Graceful Shutdown for Cloud Run container lifecycle
+let isShuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  logger.info(`Received ${signal}. Initiating graceful shutdown...`);
+
+  server.close(async () => {
+    logger.info('HTTP server closed. Draining database pool...');
+    try {
+      await db.close();
+      logger.info('Database connections closed cleanly. Exiting.');
+      process.exit(0);
+    } catch (err) {
+      logger.error('Error during database cleanup on shutdown', err);
+      process.exit(1);
+    }
+  });
+
+  // Force close if lingering requests don't finish within 10s
+  setTimeout(() => {
+    logger.error('Graceful shutdown timeout (10s) reached. Forcing exit.');
+    process.exit(1);
+  }, 10000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+module.exports = { server, startServer };

@@ -1,6 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { calculateParkingCharge, calculateOverdueFine, checkFiveMinuteReminder } = require('../billing');
+const {
+  calculateParkingCharge,
+  calculateOverdueFine,
+  checkFiveMinuteReminder,
+  toCurrency,
+  toPaise,
+  fromPaise
+} = require('../billing');
 
 test('Tariff Boundary: 14:59 (< 15 min - Nil or ₹50 if pending fine)', () => {
   const normal = calculateParkingCharge(14 * 60 + 59, false, '4W');
@@ -105,4 +112,30 @@ test('Late Payment Overdue Fine: ₹100 per day', () => {
   assert.strictEqual(calculateOverdueFine(1), 100);
   assert.strictEqual(calculateOverdueFine(3), 300);
   assert.strictEqual(calculateOverdueFine(5.8), 500); // floored to 5 days
+});
+
+test('Financial Arithmetic & PostgreSQL NUMERIC Compatibility: safe money conversion', () => {
+  // 1. Handles PostgreSQL NUMERIC strings without string concatenation
+  const pgStringFine = '100.00';
+  const additionalFine = 100;
+  // Dangerous: (pgStringFine || 0) + additionalFine === '100.00100'
+  // Safe: toCurrency(toCurrency(pgStringFine) + additionalFine) === 200
+  const result = toCurrency(toCurrency(pgStringFine) + additionalFine);
+  assert.strictEqual(result, 200, 'Must perform numeric addition, never string concatenation');
+  assert.strictEqual(typeof result, 'number');
+
+  // 2. Minor units conversion (paise)
+  assert.strictEqual(toPaise('250.50'), 25050);
+  assert.strictEqual(fromPaise(25050), 250.50);
+  assert.strictEqual(toPaise(100), 10000);
+  assert.strictEqual(fromPaise(10000), 100);
+
+  // 3. Null and undefined safety
+  assert.strictEqual(toCurrency(null), 0);
+  assert.strictEqual(toCurrency(undefined), 0);
+  assert.strictEqual(toCurrency(''), 0);
+
+  // 4. Exact 2-decimal rounding
+  assert.strictEqual(toCurrency(123.456), 123.46);
+  assert.strictEqual(toCurrency('45.99'), 45.99);
 });

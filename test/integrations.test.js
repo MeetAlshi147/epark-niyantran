@@ -49,13 +49,13 @@ test('Razorpay Payment Gateway: creates order and validates HMAC signature', asy
   assert.strictEqual(invalidVerification.valid, false);
 });
 
-test('Gateway Settings: persists and retrieves configuration', () => {
+test('Gateway Settings: persists and retrieves configuration', async () => {
   const current = getApiSettings();
   assert.ok(current.vahan.endpointUrl);
   assert.ok(current.sms.provider);
   assert.ok(current.payment.provider);
 
-  const updated = saveApiSettings({
+  const updated = await saveApiSettings({
     vahan: { ...current.vahan, mode: 'auto' },
     sms: { ...current.sms, senderId: 'PARKNG' },
     payment: { ...current.payment, mode: 'test' }

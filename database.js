@@ -1,173 +1,469 @@
 /**
- * Smart Parking Management System - Database Layer
- * Implements persistent SQLite database via Node's native node:sqlite.
+ * eParkNiyantran - Unified Database Layer
+ * Dual-Mode Database Engine:
+ * 1. Cloud SQL for PostgreSQL (via 'pg' pool when DATABASE_URL is configured)
+ * 2. SQLite WAL engine (via native node:sqlite for local development & offline testing)
  */
 
-const { DatabaseSync } = require('node:sqlite');
 const path = require('node:path');
 const fs = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
+const { Pool } = require('pg');
+const logger = require('./logger');
 const { MOCK_MPARIVAHAN_DATABASE } = require('./ocr');
 const { DEFAULT_TARIFF } = require('./billing');
 
-const DB_PATH = path.join(__dirname, 'data', 'smart_parking.db');
+const DATABASE_URL = process.env.DATABASE_URL;
+const isPostgres = Boolean(DATABASE_URL);
 
-// Ensure data directory exists
-if (!fs.existsSync(path.join(__dirname, 'data'))) {
-  fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
+let pgPool = null;
+let sqliteDb = null;
+
+// Normalize parameters passed as either an array or rest parameters, mapping undefined to null
+function normalizeParams(params) {
+  const list = (params.length === 1 && Array.isArray(params[0])) ? params[0] : params;
+  return list.map(val => (val === undefined ? null : val));
 }
 
-const db = new DatabaseSync(DB_PATH);
+// Translate SQLite '?' positional placeholders to PostgreSQL '$1, $2, ...'
+function convertPlaceholders(sql) {
+  let paramIndex = 1;
+  let inString = false;
+  let quoteChar = '';
+  let result = '';
 
-// Enable WAL mode for high concurrency
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+  for (let i = 0; i < sql.length; i++) {
+    const char = sql[i];
+    if (inString) {
+      result += char;
+      if (char === quoteChar) {
+        if (i + 1 < sql.length && sql[i + 1] === quoteChar) {
+          result += sql[++i];
+        } else {
+          inString = false;
+        }
+      }
+    } else {
+      if (char === "'" || char === '"') {
+        inString = true;
+        quoteChar = char;
+        result += char;
+      } else if (char === '?') {
+        result += `$${paramIndex++}`;
+      } else {
+        result += char;
+      }
+    }
+  }
+  return result;
+}
+
+// Clean query for target engine: translate placeholders for PG, strip 'FOR UPDATE' for SQLite
+function cleanSqlForEngine(sql, isPg) {
+  if (isPg) return convertPlaceholders(sql);
+  return sql.replace(/\s+FOR\s+UPDATE\b/gi, '');
+}
 
 /**
- * Initialize Tables
+ * Automatically determine the appropriate SSL configuration for PostgreSQL connections.
+ * - Unix domain sockets (e.g. Cloud Run's /cloudsql/ mount) do not support TLS/SSL and must use ssl: false.
+ * - Standard TCP network connections in production enforce encrypted TLS ({ rejectUnauthorized: false }).
+ * - Explicit DB_SSL or ?sslmode=disable in DATABASE_URL overrides default behavior.
  */
-function initializeDatabase() {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS vehicles (
-      plate TEXT PRIMARY KEY,
-      category TEXT NOT NULL,
-      owner_name TEXT,
-      phone TEXT,
-      make_model TEXT,
-      color TEXT,
-      rc_status TEXT DEFAULT 'ACTIVE',
-      is_banned INTEGER DEFAULT 0,
-      ban_until TEXT,
-      has_pending_fine INTEGER DEFAULT 0,
-      pending_fine_amount REAL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
+function resolvePostgresSslConfig(connectionUrl) {
+  if (process.env.DB_SSL === 'false' || process.env.DB_SSL === '0') return false;
+  if (process.env.DB_SSL === 'true' || process.env.DB_SSL === '1') return { rejectUnauthorized: false };
+  if (!connectionUrl) return false;
 
-    CREATE TABLE IF NOT EXISTS slots (
-      slot_id TEXT PRIMARY KEY,
-      category TEXT NOT NULL, -- '2W' or '4W'
-      zone TEXT NOT NULL,
-      is_occupied INTEGER DEFAULT 0,
-      current_session_id TEXT,
-      sensor_status TEXT DEFAULT 'ONLINE',
-      hardware_esp32_id TEXT
-    );
+  const isUnixSocket = connectionUrl.includes('host=/cloudsql/') ||
+                       connectionUrl.includes('host=%2Fcloudsql%2F') ||
+                       /\/cloudsql\//.test(connectionUrl);
+  if (isUnixSocket) return false;
 
-    CREATE TABLE IF NOT EXISTS sessions (
-      session_id TEXT PRIMARY KEY,
-      vehicle_plate TEXT NOT NULL,
-      slot_id TEXT NOT NULL,
-      category TEXT NOT NULL,
-      entry_time TEXT NOT NULL,
-      exit_time TEXT,
-      status TEXT NOT NULL, -- 'ACTIVE', 'PENDING_PAYMENT', 'COMPLETED', 'OVERDUE', 'MISSING_EXIT', 'TOWED'
-      tariff_version TEXT NOT NULL,
-      duration_seconds INTEGER DEFAULT 0,
-      tier_label TEXT,
-      basic_amount REAL DEFAULT 0,
-      fine_amount REAL DEFAULT 0,
-      total_amount REAL DEFAULT 0,
-      agency_share REAL DEFAULT 0,
-      facility_share REAL DEFAULT 0,
-      operator_entry_id TEXT NOT NULL,
-      operator_exit_id TEXT,
-      five_min_reminder_sent INTEGER DEFAULT 0,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (vehicle_plate) REFERENCES vehicles(plate),
-      FOREIGN KEY (slot_id) REFERENCES slots(slot_id)
-    );
+  if (connectionUrl.includes('sslmode=disable')) return false;
 
-    CREATE TABLE IF NOT EXISTS evidence (
-      evidence_id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      capture_type TEXT NOT NULL, -- 'ENTRY_FRONT', 'EXIT_REAR'
-      image_data TEXT, -- Base64 or image URI
-      ocr_raw TEXT,
-      ocr_confidence REAL,
-      manual_correction INTEGER DEFAULT 0,
-      corrected_by_operator_id TEXT,
-      notes TEXT,
-      timestamp TEXT NOT NULL,
-      FOREIGN KEY (session_id) REFERENCES sessions(session_id)
-    );
+  if (process.env.NODE_ENV === 'production') {
+    return { rejectUnauthorized: false };
+  }
+  return false;
+}
 
-    CREATE TABLE IF NOT EXISTS payments (
-      payment_id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      vehicle_plate TEXT NOT NULL,
-      provider_ref TEXT,
-      amount REAL NOT NULL,
-      status TEXT NOT NULL, -- 'PENDING', 'SUCCESS', 'FAILED'
-      method TEXT NOT NULL, -- 'UPI_QR', 'CARD', 'NETBANKING', 'CASH_ATTENDANT'
-      confirmation_timestamp TEXT,
-      reconciliation_status TEXT DEFAULT 'VERIFIED',
-      signature_hash TEXT,
-      FOREIGN KEY (session_id) REFERENCES sessions(session_id)
-    );
+if (isPostgres) {
+  logger.info('Initializing PostgreSQL connection pool for Cloud SQL...');
+  pgPool = new Pool({
+    connectionString: DATABASE_URL,
+    max: parseInt(process.env.DB_POOL_MAX, 10) || 5,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 5000,
+    ssl: resolvePostgresSslConfig(DATABASE_URL)
+  });
 
-    CREATE TABLE IF NOT EXISTS notifications (
-      notification_id TEXT PRIMARY KEY,
-      session_id TEXT,
-      recipient_phone TEXT NOT NULL,
-      message_type TEXT NOT NULL, -- 'ENTRY_WELCOME', 'FIVE_MIN_REMINDER', 'PAYMENT_LINK', 'PAYMENT_RECEIPT', 'OVERDUE_ALERT', 'TOWING_NOTICE'
-      message_body TEXT NOT NULL,
-      dlt_template_id TEXT,
-      status TEXT NOT NULL, -- 'QUEUED', 'SENT', 'FAILED'
-      scheduled_time TEXT NOT NULL,
-      sent_time TEXT,
-      retry_count INTEGER DEFAULT 0,
-      failure_reason TEXT
-    );
+  pgPool.on('error', (err) => {
+    logger.error('Unexpected error on idle PostgreSQL client in pool', err);
+  });
+} else if (process.env.NODE_ENV === 'production') {
+  if (process.env.ALLOW_EPHEMERAL_DEMO_SQLITE === 'true') {
+    logger.warn('==============================================================================');
+    logger.warn('⚠️ WARNING: EPHEMERAL DEMO MODE ACTIVE IN PRODUCTION ENVIRONMENT.');
+    logger.warn('⚠️ Running in-container SQLite without persistent Cloud SQL PostgreSQL.');
+    logger.warn('⚠️ Data WILL NOT persist across Cloud Run container restarts or replacements.');
+    logger.warn('⚠️ DO NOT USE FOR REAL PARKING OPERATIONS OR ACTUAL MONETARY TRANSACTIONS.');
+    logger.warn('==============================================================================');
+    initSqlite();
+  } else {
+    const fatalMsg = 'FATAL CONFIGURATION ERROR: Production deployment requires a persistent PostgreSQL database via DATABASE_URL. Ephemeral SQLite fallback is permanently blocked in production to prevent silent data loss across Cloud Run instances. For a non-production evaluation demo only, explicitly set ALLOW_EPHEMERAL_DEMO_SQLITE=true.';
+    logger.error(fatalMsg);
+    throw new Error(fatalMsg);
+  }
+} else {
+  initSqlite();
+}
 
-    CREATE TABLE IF NOT EXISTS audit_events (
-      audit_id TEXT PRIMARY KEY,
-      entity_type TEXT NOT NULL,
-      entity_id TEXT NOT NULL,
-      action TEXT NOT NULL,
-      operator_id TEXT NOT NULL,
-      old_value TEXT,
-      new_value TEXT,
-      reason TEXT,
-      timestamp TEXT NOT NULL
-    );
+function initSqlite() {
+  const dbDir = process.env.DATABASE_DIR || path.join(__dirname, 'data');
+  if (!fs.existsSync(dbDir)) {
+    fs.mkdirSync(dbDir, { recursive: true });
+  }
+  const dbPath = process.env.DATABASE_PATH || path.join(dbDir, 'smart_parking.db');
+  sqliteDb = new DatabaseSync(dbPath);
+  try {
+    sqliteDb.exec('PRAGMA busy_timeout = 5000;');
+    sqliteDb.exec('PRAGMA foreign_keys = ON;');
+    sqliteDb.exec('PRAGMA journal_mode = WAL;');
+  } catch (_) {
+    // WAL mode already active or busy lock handled
+  }
+}
 
-    CREATE TABLE IF NOT EXISTS tariff_configs (
-      config_key TEXT PRIMARY KEY,
-      config_value TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-  `);
+/**
+ * Unified Async Database Interface
+ */
+const db = {
+  isPostgres,
+  isDemoMode: Boolean(process.env.ALLOW_EPHEMERAL_DEMO_SQLITE === 'true' && !isPostgres),
+
+  async get(sql, ...params) {
+    const cleanParams = normalizeParams(params);
+    if (isPostgres) {
+      const pgSql = convertPlaceholders(sql);
+      const res = await pgPool.query(pgSql, cleanParams);
+      return res.rows[0];
+    } else {
+      const sqliteSql = cleanSqlForEngine(sql, false);
+      return sqliteDb.prepare(sqliteSql).get(...cleanParams);
+    }
+  },
+
+  async all(sql, ...params) {
+    const cleanParams = normalizeParams(params);
+    if (isPostgres) {
+      const pgSql = convertPlaceholders(sql);
+      const res = await pgPool.query(pgSql, cleanParams);
+      return res.rows;
+    } else {
+      const sqliteSql = cleanSqlForEngine(sql, false);
+      return sqliteDb.prepare(sqliteSql).all(...cleanParams);
+    }
+  },
+
+  async run(sql, ...params) {
+    const cleanParams = normalizeParams(params);
+    if (isPostgres) {
+      const pgSql = convertPlaceholders(sql);
+      const res = await pgPool.query(pgSql, cleanParams);
+      return { changes: res.rowCount, rowCount: res.rowCount };
+    } else {
+      const sqliteSql = cleanSqlForEngine(sql, false);
+      const res = sqliteDb.prepare(sqliteSql).run(...cleanParams);
+      return { changes: res.changes, lastInsertRowid: res.lastInsertRowid };
+    }
+  },
+
+  async exec(sql) {
+    if (isPostgres) {
+      await pgPool.query(sql);
+    } else {
+      sqliteDb.exec(cleanSqlForEngine(sql, false));
+    }
+  },
+
+  /**
+   * Execute operations within an atomic transaction
+   */
+  async transaction(callback) {
+    if (isPostgres) {
+      const client = await pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        const txWrapper = {
+          async get(sql, ...params) {
+            const pgSql = convertPlaceholders(sql);
+            const res = await client.query(pgSql, normalizeParams(params));
+            return res.rows[0];
+          },
+          async all(sql, ...params) {
+            const pgSql = convertPlaceholders(sql);
+            const res = await client.query(pgSql, normalizeParams(params));
+            return res.rows;
+          },
+          async run(sql, ...params) {
+            const pgSql = convertPlaceholders(sql);
+            const res = await client.query(pgSql, normalizeParams(params));
+            return { changes: res.rowCount, rowCount: res.rowCount };
+          }
+        };
+        const result = await callback(txWrapper);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    } else {
+      sqliteDb.exec('BEGIN IMMEDIATE');
+      try {
+        const result = await callback(db);
+        sqliteDb.exec('COMMIT');
+        return result;
+      } catch (err) {
+        sqliteDb.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  },
+
+  /**
+   * Backward-compatible synchronous prepare for SQLite fallback
+   */
+  prepare(sql) {
+    if (isPostgres) {
+      throw new Error('Synchronous db.prepare() is not supported on PostgreSQL. Use await db.get(), await db.all(), or await db.run().');
+    }
+    return sqliteDb.prepare(cleanSqlForEngine(sql, false));
+  },
+
+  /**
+   * Database connectivity health check
+   */
+  async checkHealth() {
+    const start = Date.now();
+    try {
+      if (process.env.NODE_ENV === 'production' && !isPostgres) {
+        if (process.env.ALLOW_EPHEMERAL_DEMO_SQLITE === 'true') {
+          sqliteDb.prepare('SELECT 1').get();
+          return {
+            status: 'healthy',
+            latencyMs: Date.now() - start,
+            driver: 'sqlite_ephemeral_demo',
+            warning: 'EPHEMERAL DEMO MODE: In-container SQLite storage active. Records will reset on container restart.'
+          };
+        }
+        return {
+          status: 'unhealthy',
+          latencyMs: Date.now() - start,
+          driver: 'blocked_ephemeral_sqlite',
+          error: 'DATABASE_URL not configured. Production requires PostgreSQL.'
+        };
+      }
+      if (isPostgres) {
+        await pgPool.query('SELECT 1');
+      } else {
+        sqliteDb.prepare('SELECT 1').get();
+      }
+      return {
+        status: 'healthy',
+        latencyMs: Date.now() - start,
+        driver: isPostgres ? 'postgresql' : 'sqlite'
+      };
+    } catch (err) {
+      return {
+        status: 'unhealthy',
+        latencyMs: Date.now() - start,
+        driver: isPostgres ? 'postgresql' : 'sqlite',
+        error: err.message
+      };
+    }
+  },
+
+  /**
+   * Graceful database connection cleanup
+   */
+  async close() {
+    if (isPostgres && pgPool) {
+      await pgPool.end();
+      logger.info('PostgreSQL connection pool drained.');
+    } else if (sqliteDb) {
+      sqliteDb.close();
+      logger.info('SQLite database connection closed.');
+    }
+  }
+};
+
+/**
+ * Initialize Tables & Seed Default Configuration
+ */
+async function initializeDatabase() {
+  if (isPostgres) {
+    // Read and apply migration DDL on PostgreSQL
+    const migrationFile = path.join(__dirname, 'migrations', '001_initial_schema.sql');
+    if (fs.existsSync(migrationFile)) {
+      const ddl = fs.readFileSync(migrationFile, 'utf8');
+      await db.exec(ddl);
+    }
+  } else {
+    // SQLite Schema
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS vehicles (
+        plate TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        owner_name TEXT,
+        phone TEXT,
+        make_model TEXT,
+        color TEXT,
+        rc_status TEXT DEFAULT 'ACTIVE',
+        is_banned INTEGER DEFAULT 0,
+        ban_until TEXT,
+        has_pending_fine INTEGER DEFAULT 0,
+        pending_fine_amount REAL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS slots (
+        slot_id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        zone TEXT NOT NULL,
+        is_occupied INTEGER DEFAULT 0,
+        current_session_id TEXT,
+        sensor_status TEXT DEFAULT 'ONLINE',
+        hardware_esp32_id TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        vehicle_plate TEXT NOT NULL,
+        slot_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        entry_time TEXT NOT NULL,
+        exit_time TEXT,
+        status TEXT NOT NULL,
+        tariff_version TEXT NOT NULL,
+        duration_seconds INTEGER DEFAULT 0,
+        tier_label TEXT,
+        basic_amount REAL DEFAULT 0,
+        fine_amount REAL DEFAULT 0,
+        total_amount REAL DEFAULT 0,
+        agency_share REAL DEFAULT 0,
+        facility_share REAL DEFAULT 0,
+        operator_entry_id TEXT NOT NULL,
+        operator_exit_id TEXT,
+        five_min_reminder_sent INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (vehicle_plate) REFERENCES vehicles(plate),
+        FOREIGN KEY (slot_id) REFERENCES slots(slot_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS evidence (
+        evidence_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        capture_type TEXT NOT NULL,
+        image_data TEXT,
+        ocr_raw TEXT,
+        ocr_confidence REAL,
+        manual_correction INTEGER DEFAULT 0,
+        corrected_by_operator_id TEXT,
+        notes TEXT,
+        timestamp TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS payments (
+        payment_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        vehicle_plate TEXT NOT NULL,
+        provider_ref TEXT,
+        amount REAL NOT NULL,
+        status TEXT NOT NULL,
+        method TEXT NOT NULL,
+        confirmation_timestamp TEXT,
+        reconciliation_status TEXT DEFAULT 'VERIFIED',
+        signature_hash TEXT,
+        FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        notification_id TEXT PRIMARY KEY,
+        session_id TEXT,
+        recipient_phone TEXT NOT NULL,
+        message_type TEXT NOT NULL,
+        message_body TEXT NOT NULL,
+        dlt_template_id TEXT,
+        status TEXT NOT NULL,
+        scheduled_time TEXT NOT NULL,
+        sent_time TEXT,
+        retry_count INTEGER DEFAULT 0,
+        failure_reason TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_events (
+        audit_id TEXT PRIMARY KEY,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        operator_id TEXT NOT NULL,
+        old_value TEXT,
+        new_value TEXT,
+        reason TEXT,
+        timestamp TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tariff_configs (
+        config_key TEXT PRIMARY KEY,
+        config_value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+  }
 
   // Seed default slots if not already populated
-  const slotCount = db.prepare('SELECT COUNT(*) as count FROM slots').get().count;
-  if (slotCount === 0) {
-    const insertSlot = db.prepare(`
-      INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
-      VALUES (?, ?, ?, 0, NULL, 'ONLINE', ?)
-    `);
+  const slotCountRow = await db.get('SELECT COUNT(*) as count FROM slots');
+  const slotCount = parseInt(slotCountRow ? slotCountRow.count : 0, 10);
 
+  if (slotCount === 0) {
     // 12 Two-Wheeler bays (Zone A)
     for (let i = 1; i <= 12; i++) {
       const slotId = `2W-${String(i).padStart(2, '0')}`;
-      insertSlot.run(slotId, '2W', 'Zone A (Two-Wheelers)', `ESP32-NODE-2W-${i}`);
+      await db.run(
+        `INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
+         VALUES (?, ?, ?, 0, NULL, 'ONLINE', ?)
+         ON CONFLICT (slot_id) DO NOTHING`,
+        slotId, '2W', 'Zone A (Two-Wheelers)', `ESP32-NODE-2W-${i}`
+      );
     }
 
     // 16 Four-Wheeler bays (Zone B)
     for (let i = 1; i <= 16; i++) {
       const slotId = `4W-${String(i).padStart(2, '0')}`;
-      insertSlot.run(slotId, '4W', 'Zone B (Four-Wheelers)', `ESP32-NODE-4W-${i}`);
+      await db.run(
+        `INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
+         VALUES (?, ?, ?, 0, NULL, 'ONLINE', ?)
+         ON CONFLICT (slot_id) DO NOTHING`,
+        slotId, '4W', 'Zone B (Four-Wheelers)', `ESP32-NODE-4W-${i}`
+      );
     }
   }
 
   // Seed initial mock vehicles
-  const vehicleCount = db.prepare('SELECT COUNT(*) as count FROM vehicles').get().count;
-  if (vehicleCount === 0) {
-    const insertVehicle = db.prepare(`
-      INSERT INTO vehicles (plate, category, owner_name, phone, make_model, color, rc_status, is_banned, ban_until, has_pending_fine, pending_fine_amount, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+  const vehicleCountRow = await db.get('SELECT COUNT(*) as count FROM vehicles');
+  const vehicleCount = parseInt(vehicleCountRow ? vehicleCountRow.count : 0, 10);
 
+  if (vehicleCount === 0) {
     for (const [plate, v] of Object.entries(MOCK_MPARIVAHAN_DATABASE)) {
-      insertVehicle.run(
+      await db.run(
+        `INSERT INTO vehicles (plate, category, owner_name, phone, make_model, color, rc_status, is_banned, ban_until, has_pending_fine, pending_fine_amount, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (plate) DO NOTHING`,
         plate,
         v.category,
         v.owner,
@@ -185,39 +481,52 @@ function initializeDatabase() {
   }
 
   // Seed active tariff config if not present
-  const tariffConfig = db.prepare('SELECT config_value FROM tariff_configs WHERE config_key = ?').get('active_tariff');
+  const tariffConfig = await db.get('SELECT config_value FROM tariff_configs WHERE config_key = ?', 'active_tariff');
   if (!tariffConfig) {
-    db.prepare('INSERT INTO tariff_configs (config_key, config_value, updated_at) VALUES (?, ?, ?)')
-      .run('active_tariff', JSON.stringify(DEFAULT_TARIFF), new Date().toISOString());
+    await db.run(
+      `INSERT INTO tariff_configs (config_key, config_value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT (config_key) DO NOTHING`,
+      'active_tariff', JSON.stringify(DEFAULT_TARIFF), new Date().toISOString()
+    );
   }
 }
 
 /**
  * Record an audit log event
  */
-function recordAudit(entityType, entityId, action, operatorId, oldValue, newValue, reason = '') {
+async function recordAudit(entityType, entityId, action, operatorId, oldValue, newValue, reason = '') {
   const auditId = 'AUD-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
-  db.prepare(`
-    INSERT INTO audit_events (audit_id, entity_type, entity_id, action, operator_id, old_value, new_value, reason, timestamp)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    auditId,
-    entityType,
-    entityId,
-    action,
-    operatorId,
-    typeof oldValue === 'object' ? JSON.stringify(oldValue) : String(oldValue || ''),
-    typeof newValue === 'object' ? JSON.stringify(newValue) : String(newValue || ''),
-    reason,
-    new Date().toISOString()
-  );
+  try {
+    await db.run(
+      `INSERT INTO audit_events (audit_id, entity_type, entity_id, action, operator_id, old_value, new_value, reason, timestamp)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      auditId,
+      entityType,
+      entityId,
+      action,
+      operatorId,
+      typeof oldValue === 'object' ? JSON.stringify(oldValue) : String(oldValue || ''),
+      typeof newValue === 'object' ? JSON.stringify(newValue) : String(newValue || ''),
+      reason,
+      new Date().toISOString()
+    );
+  } catch (err) {
+    logger.warn('Failed to record audit event', { error: err.message, auditId });
+  }
   return auditId;
 }
 
-initializeDatabase();
+// Automatically initialize schema on load
+initializeDatabase().catch(err => {
+  logger.error('Database initialization error:', err);
+});
 
 module.exports = {
   db,
   recordAudit,
-  initializeDatabase
+  initializeDatabase,
+  convertPlaceholders,
+  cleanSqlForEngine,
+  resolvePostgresSslConfig
 };

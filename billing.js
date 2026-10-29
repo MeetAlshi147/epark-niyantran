@@ -47,11 +47,14 @@ function calculateParkingCharge(durationSeconds, hasPendingFine = false, vehicle
   
   // Apply vehicle category modifier (e.g., 2-wheelers get a concession if configured)
   const categoryMultiplier = vehicleCategory === '2W' ? (tariff.twoWheelerDiscountFactor || 1.0) : 1.0;
-  const adjustedBaseCharge = Math.round(baseCharge * categoryMultiplier);
+  const basePaise = toPaise(baseCharge);
+  const adjustedBasePaise = Math.round(basePaise * categoryMultiplier);
+  const adjustedBaseCharge = fromPaise(adjustedBasePaise);
 
-  // Agency share: 10% of basic charge (calculated on standard basic charge rate)
-  const agencyShare = Math.round(adjustedBaseCharge * (tariff.agencyFeePercentage / 100));
-  const facilityShare = adjustedBaseCharge - agencyShare;
+  // Agency share: exactly configured % of basic charge in integer paise
+  const agencySharePaise = Math.round(adjustedBasePaise * (tariff.agencyFeePercentage / 100));
+  const agencyShare = fromPaise(agencySharePaise);
+  const facilityShare = fromPaise(adjustedBasePaise - agencySharePaise);
 
   // Ban flag: if duration > 180 minutes, propose 10-day parking ban
   const appliesBan = matchedTier.banDays > 0;
@@ -81,7 +84,7 @@ function calculateParkingCharge(durationSeconds, hasPendingFine = false, vehicle
 function calculateOverdueFine(daysOverdue, customTariff = DEFAULT_TARIFF) {
   const days = Math.max(0, Math.floor(daysOverdue));
   const rate = customTariff.latePaymentFinePerDay || 100;
-  return days * rate;
+  return fromPaise(toPaise(days * rate));
 }
 
 /**
@@ -127,10 +130,39 @@ function formatDuration(seconds) {
   return `${m}m ${s}s`;
 }
 
+/**
+ * Safe Financial & Currency Arithmetic Helpers
+ * Converts any currency input (number, string from PostgreSQL NUMERIC, etc.)
+ * into integer minor units (paise: 1 INR = 100 paise) to prevent float rounding
+ * and accidental string concatenation in financial operations.
+ */
+function toPaise(amount) {
+  if (amount === null || amount === undefined || amount === '') return 0;
+  if (typeof amount === 'number') {
+    if (isNaN(amount) || !isFinite(amount)) return 0;
+    return Math.round(amount * 100);
+  }
+  const cleanStr = String(amount).trim().replace(/,/g, '');
+  const num = parseFloat(cleanStr);
+  if (isNaN(num) || !isFinite(num)) return 0;
+  return Math.round(num * 100);
+}
+
+function fromPaise(paise) {
+  return Math.round(paise) / 100;
+}
+
+function toCurrency(amount) {
+  return fromPaise(toPaise(amount));
+}
+
 module.exports = {
   DEFAULT_TARIFF,
   calculateParkingCharge,
   calculateOverdueFine,
   checkFiveMinuteReminder,
-  formatDuration
+  formatDuration,
+  toPaise,
+  fromPaise,
+  toCurrency
 };

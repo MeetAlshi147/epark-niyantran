@@ -10,6 +10,26 @@ let currentPaymentSessionId = null;
 let currentSelectedSessionForExit = null;
 let currentVahanVerified = true;
 
+// Helper to provide admin authentication headers when configured
+function getAdminHeaders(extra = {}) {
+  const headers = { 'X-Operator-Id': currentOperator, ...extra };
+  const key = sessionStorage.getItem('epark_admin_key');
+  if (key) {
+    headers['X-Admin-Key'] = key;
+  }
+  return headers;
+}
+
+// Prompt operator for Admin API Key if required
+async function requestAdminKey() {
+  const key = prompt('🔒 Admin Authorization Required\nPlease enter the Admin API Key:');
+  if (key && key.trim()) {
+    sessionStorage.setItem('epark_admin_key', key.trim());
+    return key.trim();
+  }
+  return null;
+}
+
 // Initialize on DOM loaded
 document.addEventListener('DOMContentLoaded', () => {
   initIcons();
@@ -32,6 +52,17 @@ document.addEventListener('DOMContentLoaded', () => {
   loadNotifications();
   loadReports();
   loadGatewaySettings();
+
+  // Check demo mode from health API and update demo banner
+  fetch('/api/health')
+    .then(r => r.json())
+    .then(data => {
+      const banner = document.getElementById('demoNoticeBanner');
+      if (banner && data.demoMode === false) {
+        banner.classList.add('hidden');
+      }
+    })
+    .catch(() => {});
 
   // Trigger initial RTO lookup for default plate
   verifyRtoPlate('MH12AB1234');
@@ -894,15 +925,27 @@ function initGatewaysTab() {
     };
 
     try {
-      const res = await fetch('/api/gateways/settings', {
+      let res = await fetch('/api/gateways/settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Operator-Id': currentOperator },
+        headers: getAdminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
+      if (res.status === 401) {
+        const key = await requestAdminKey();
+        if (key) {
+          res = await fetch('/api/gateways/settings', {
+            method: 'POST',
+            headers: getAdminHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(payload)
+          });
+        }
+      }
       const data = await res.json();
       if (data.success) {
         alert('✅ API Gateway Credentials updated successfully!');
         loadGatewaySettings();
+      } else {
+        alert('⚠️ ' + (data.error || 'Failed to update gateway settings'));
       }
     } catch (e) {
       alert('Error updating gateway settings');
@@ -1166,16 +1209,27 @@ async function loadExceptions() {
 function initExceptionsActions() {
   document.getElementById('btnApplyDailyFine').addEventListener('click', async () => {
     try {
-      const res = await fetch('/api/exceptions/apply-daily-fine', {
+      let res = await fetch('/api/exceptions/apply-daily-fine', {
         method: 'POST',
-        headers: { 'X-Operator-Id': currentOperator }
+        headers: getAdminHeaders()
       });
+      if (res.status === 401) {
+        const key = await requestAdminKey();
+        if (key) {
+          res = await fetch('/api/exceptions/apply-daily-fine', {
+            method: 'POST',
+            headers: getAdminHeaders()
+          });
+        }
+      }
       const data = await res.json();
       if (data.success) {
         alert(`✅ ₹100/day late penalty applied to ${data.updatedCount} unpaid session(s). 10-day ban enforced.`);
         loadExceptions();
         loadNotifications();
         loadReports();
+      } else {
+        alert('⚠️ ' + (data.error || 'Failed to apply daily fine'));
       }
     } catch (e) {
       alert('Error applying daily fine');
@@ -1187,10 +1241,19 @@ function initExceptionsActions() {
       return;
     }
     try {
-      const res = await fetch('/api/exceptions/end-of-day-clearance', {
+      let res = await fetch('/api/exceptions/end-of-day-clearance', {
         method: 'POST',
-        headers: { 'X-Operator-Id': currentOperator }
+        headers: getAdminHeaders()
       });
+      if (res.status === 401) {
+        const key = await requestAdminKey();
+        if (key) {
+          res = await fetch('/api/exceptions/end-of-day-clearance', {
+            method: 'POST',
+            headers: getAdminHeaders()
+          });
+        }
+      }
       const data = await res.json();
       if (data.success) {
         alert(`🧹 End-of-Day Clearance Completed!\n${data.towedVehiclesCount} unauthorized vehicles marked for towing.\nAll slots cleared.`);
@@ -1199,6 +1262,8 @@ function initExceptionsActions() {
         loadExceptions();
         loadNotifications();
         loadReports();
+      } else {
+        alert('⚠️ ' + (data.error || 'Failed to execute clearance sweep'));
       }
     } catch (e) {
       alert('Error running clearance sweep');
@@ -1365,7 +1430,15 @@ async function loadReports() {
 
 // Export Full Database Backup
 function initExportAction() {
-  document.getElementById('btnExportData').addEventListener('click', () => {
-    window.location.href = '/api/export';
+  document.getElementById('btnExportData').addEventListener('click', async () => {
+    let key = sessionStorage.getItem('epark_admin_key');
+    if (!key) {
+      key = await requestAdminKey();
+    }
+    if (key) {
+      window.location.href = `/api/export?key=${encodeURIComponent(key)}`;
+    } else {
+      window.location.href = '/api/export';
+    }
   });
 }

@@ -32,39 +32,55 @@ const DEFAULT_API_SETTINGS = {
   }
 };
 
+let cachedApiSettings = JSON.parse(JSON.stringify(DEFAULT_API_SETTINGS));
+
 /**
- * Get active API settings from database or default
+ * Load API settings asynchronously from database
  */
-function getApiSettings() {
+async function loadApiSettingsFromDb() {
   try {
-    const row = db.prepare("SELECT config_value FROM tariff_configs WHERE config_key = 'api_settings'").get();
+    const row = await db.get("SELECT config_value FROM tariff_configs WHERE config_key = 'api_settings'");
     if (row && row.config_value) {
-      return JSON.parse(row.config_value);
+      cachedApiSettings = {
+        vahan: { ...DEFAULT_API_SETTINGS.vahan, ...(JSON.parse(row.config_value).vahan || {}) },
+        sms: { ...DEFAULT_API_SETTINGS.sms, ...(JSON.parse(row.config_value).sms || {}) },
+        payment: { ...DEFAULT_API_SETTINGS.payment, ...(JSON.parse(row.config_value).payment || {}) }
+      };
     }
   } catch (e) {
-    console.warn('Using default API settings:', e.message);
+    // Fall back to default
   }
-  return DEFAULT_API_SETTINGS;
+}
+
+// Initial async load
+loadApiSettingsFromDb().catch(() => {});
+
+/**
+ * Get active API settings from memory or default
+ */
+function getApiSettings() {
+  return cachedApiSettings;
 }
 
 /**
  * Save updated API settings
  */
-function saveApiSettings(settings, operatorId = 'ADMIN') {
+async function saveApiSettings(settings, operatorId = 'ADMIN') {
   const current = getApiSettings();
   const merged = {
     vahan: { ...current.vahan, ...(settings.vahan || {}) },
     sms: { ...current.sms, ...(settings.sms || {}) },
     payment: { ...current.payment, ...(settings.payment || {}) }
   };
+  cachedApiSettings = merged;
 
-  db.prepare(`
+  await db.run(`
     INSERT INTO tariff_configs (config_key, config_value, updated_at)
     VALUES ('api_settings', ?, ?)
-    ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at
-  `).run(JSON.stringify(merged), new Date().toISOString());
+    ON CONFLICT (config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at
+  `, JSON.stringify(merged), new Date().toISOString());
 
-  recordAudit('API_CONFIG', 'GATEWAYS', 'UPDATE_SETTINGS', operatorId, null, {
+  await recordAudit('API_CONFIG', 'GATEWAYS', 'UPDATE_SETTINGS', operatorId, null, {
     vahanEndpoint: merged.vahan.endpointUrl,
     vahanHasKey: !!merged.vahan.apiKey,
     smsProvider: merged.sms.provider,
@@ -390,10 +406,10 @@ async function sendSmsViaGateway(sessionId, phone, messageType, messageBody) {
 
   // Save in notifications log
   const now = new Date().toISOString();
-  db.prepare(`
+  await db.run(`
     INSERT INTO notifications (notification_id, session_id, recipient_phone, message_type, message_body, dlt_template_id, status, scheduled_time, sent_time, retry_count, failure_reason)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(notifId, sessionId, phone || '+91 9800000000', messageType, messageBody, dltTemplateId, providerStatus, now, now, failureReason);
+  `, notifId, sessionId, phone || '+91 9800000000', messageType, messageBody, dltTemplateId, providerStatus, now, now, failureReason);
 
   return {
     notificationId: notifId,
