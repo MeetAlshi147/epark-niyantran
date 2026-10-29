@@ -9,6 +9,7 @@ const logger = require('./logger');
 const { db, recordAudit } = require('./database');
 const { sendSmsViaGateway } = require('./integrations');
 const { sendEmailConfirmation } = require('./email');
+const { insertRegistrationEvent } = require('./bigquery');
 
 let PubSubClient = null;
 try {
@@ -39,7 +40,46 @@ async function recordOutboxEvent(dbOrTx, { eventType, aggregateType = 'SESSION',
 }
 
 /**
- * Publish a single outbox event to Google Cloud Pub/Sub (or process locally in demo/test)
+ * Standardize event payload to match BigQuery schema 1-to-1 while stripping raw PII
+ */
+function standardizeRegistrationEvent(rawPayload = {}) {
+  const { maskPhone, maskEmail, hashPhoneNumber } = require('./bigquery');
+
+  const eventId = rawPayload.event_id || rawPayload.eventId || `EVT-${Date.now()}`;
+  const registrationId = rawPayload.registration_id || rawPayload.session_id || rawPayload.sessionId || '';
+  const plateNumber = (rawPayload.plate_number || rawPayload.registration_number || rawPayload.vehicle_plate || rawPayload.plate || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const verificationStatus = rawPayload.verification_status || (rawPayload.vahan_verified ? 'VERIFIED' : 'UNVERIFIED');
+  const parkingSlot = rawPayload.parking_slot || rawPayload.parking_bay || rawPayload.slot_id || null;
+  const parkingZone = rawPayload.parking_zone || rawPayload.zone || null;
+  const vehicleCategory = rawPayload.vehicle_category || rawPayload.category || '4W';
+  const timestamp = rawPayload.timestamp || rawPayload.entry_timestamp || rawPayload.entry_time || new Date().toISOString();
+  const evidenceUri = rawPayload.evidence_uri || rawPayload.evidence_object || null;
+  const rawPhone = rawPayload.driver_phone || rawPayload.driverPhone || rawPayload.phone || null;
+  const rawEmail = rawPayload.driver_email || rawPayload.driverEmail || rawPayload.email || null;
+
+  return {
+    event_id: eventId,
+    registration_id: registrationId,
+    plate_number: plateNumber,
+    verification_status: verificationStatus,
+    parking_slot: parkingSlot,
+    parking_zone: parkingZone,
+    vehicle_category: vehicleCategory,
+    evidence_uri: evidenceUri,
+    timestamp: new Date(timestamp).toISOString(),
+    entry_timestamp: new Date(timestamp).toISOString(),
+    created_at: new Date(rawPayload.created_at || timestamp).toISOString(),
+    masked_driver_phone: rawPayload.masked_driver_phone || maskPhone(rawPhone),
+    masked_driver_email: rawPayload.masked_driver_email || maskEmail(rawEmail),
+    driver_phone_hash: rawPayload.driver_phone_hash || hashPhoneNumber(rawPhone),
+    ocr_confidence: rawPayload.ocr_confidence !== undefined ? parseFloat(rawPayload.ocr_confidence) : 0.95,
+    manual_correction: Boolean(rawPayload.manual_correction),
+    operator_id: rawPayload.operator_id || 'ATTENDANT-01'
+  };
+}
+
+/**
+ * Publish a single outbox event to Google Cloud Pub/Sub with retry handling and idempotency
  */
 async function publishOutboxEvent(eventOrId) {
   let eventRecord = eventOrId;
@@ -50,51 +90,113 @@ async function publishOutboxEvent(eventOrId) {
     }
   }
 
-  const payloadObj = typeof eventRecord.payload === 'string'
+  // Idempotency: If this event is already PUBLISHED, return immediately to prevent duplicate downstream delivery
+  if (eventRecord.status === 'PUBLISHED') {
+    logger.info(`Outbox event [${eventRecord.event_id}] already marked as PUBLISHED (idempotent skip)`);
+    return {
+      success: true,
+      eventId: eventRecord.event_id,
+      pubsubPublished: true,
+      alreadyPublished: true
+    };
+  }
+
+  const rawPayload = typeof eventRecord.payload === 'string'
     ? JSON.parse(eventRecord.payload)
     : (eventRecord.payload || {});
+
+  const standardizedEvent = standardizeRegistrationEvent(rawPayload);
 
   const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
   let pubsubPublished = false;
   let messageId = null;
+  let lastPublishError = null;
 
-  // Attempt real Google Cloud Pub/Sub if SDK is present and not running unit tests
-  if (PubSubClient && process.env.NODE_ENV !== 'test' && process.env.ENABLE_PUBSUB_REAL === 'true') {
-    try {
-      const pubsub = new PubSubClient({ projectId });
-      const topic = pubsub.topic(REGISTRATION_TOPIC_NAME);
-      const dataBuffer = Buffer.from(JSON.stringify(payloadObj));
-      messageId = await topic.publishMessage({
-        data: dataBuffer,
-        attributes: {
-          eventType: eventRecord.event_type,
-          sessionId: payloadObj.session_id || '',
-          timestamp: new Date().toISOString()
+  // Real Google Cloud Pub/Sub publishing with retry and exponential backoff
+  const isPubSubEnabled = process.env.ENABLE_PUBSUB === 'true' || process.env.ENABLE_PUBSUB_REAL === 'true';
+  if (PubSubClient && process.env.NODE_ENV !== 'test' && isPubSubEnabled) {
+    const maxRetries = 3;
+    let attempt = 0;
+
+    while (attempt < maxRetries && !pubsubPublished) {
+      attempt++;
+      try {
+        const pubsub = new PubSubClient({ projectId });
+        const topic = pubsub.topic(REGISTRATION_TOPIC_NAME);
+        const dataBuffer = Buffer.from(JSON.stringify(standardizedEvent));
+
+        messageId = await topic.publishMessage({
+          data: dataBuffer,
+          attributes: {
+            eventType: eventRecord.event_type || 'vehicle.registration.created',
+            eventId: standardizedEvent.event_id,
+            registrationId: standardizedEvent.registration_id,
+            plateNumber: standardizedEvent.plate_number,
+            verificationStatus: standardizedEvent.verification_status,
+            parkingSlot: standardizedEvent.parking_slot || '',
+            timestamp: standardizedEvent.timestamp
+          }
+        });
+
+        pubsubPublished = true;
+        logger.info(`Event [${standardizedEvent.event_id}] published to Pub/Sub topic [${REGISTRATION_TOPIC_NAME}], messageId: ${messageId}`);
+      } catch (pubsubErr) {
+        lastPublishError = pubsubErr;
+        logger.warn(`Pub/Sub publish attempt ${attempt}/${maxRetries} failed: ${pubsubErr.message}`);
+        if (attempt < maxRetries) {
+          // Exponential backoff with jitter: 200ms, 400ms...
+          const backoffMs = Math.pow(2, attempt) * 100 + Math.floor(Math.random() * 50);
+          await new Promise(r => setTimeout(r, backoffMs));
         }
-      });
-      pubsubPublished = true;
-      logger.info(`Event published to Google Cloud Pub/Sub topic [${REGISTRATION_TOPIC_NAME}], messageId: ${messageId}`);
-    } catch (pubsubErr) {
-      logger.warn(`Google Cloud Pub/Sub publish error: ${pubsubErr.message}. Falling back to reliable outbox worker.`);
+      }
     }
   }
 
-  // Update outbox event status
+  // Update outbox event status in database
   const now = new Date().toISOString();
   await db.run(`
     UPDATE outbox_events
-    SET status = ?, published_at = ?, retry_count = retry_count + 1
+    SET status = ?, published_at = ?, retry_count = retry_count + 1, last_error = ?
     WHERE event_id = ?
-  `, pubsubPublished ? 'PUBLISHED' : 'PROCESSED_LOCAL', now, eventRecord.event_id);
+  `, pubsubPublished ? 'PUBLISHED' : (lastPublishError ? 'FAILED' : 'PROCESSED_LOCAL'),
+     now,
+     lastPublishError ? lastPublishError.message : null,
+     eventRecord.event_id
+  );
+
+  // BigQuery Ingestion: Select SINGLE primary path to prevent duplicate ingestion
+  // Primary Path: Pub/Sub to BigQuery subscription (managed by GCP infrastructure)
+  // Direct streaming SDK insert is ONLY invoked if explicitly configured as 'direct' mode
+  let bigqueryResult = null;
+  if (process.env.BIGQUERY_INGESTION_MODE === 'direct' && process.env.ENABLE_BIGQUERY === 'true') {
+    try {
+      bigqueryResult = await insertRegistrationEvent(standardizedEvent);
+    } catch (bqErr) {
+      logger.warn(`BigQuery direct stream notice for event ${standardizedEvent.event_id}: ${bqErr.message}`);
+    }
+  } else {
+    bigqueryResult = {
+      success: true,
+      mode: 'PUBSUB_SUBSCRIPTION',
+      status: pubsubPublished ? 'DELIVERED_VIA_PUBSUB' : 'LOCAL_BUFFER',
+      subscription: 'vehicle-registration-bq-sub',
+      table: process.env.BIGQUERY_TABLE || 'registration_events'
+    };
+  }
 
   // Trigger Notification Worker to process notifications for this registration event
-  const notificationResult = await processNotificationEvent(payloadObj);
+  const notificationResult = await processNotificationEvent({
+    ...standardizedEvent,
+    driver_phone: rawPayload.driver_phone,
+    driver_email: rawPayload.driver_email
+  });
 
   return {
     success: true,
     eventId: eventRecord.event_id,
     pubsubPublished,
     pubsubMessageId: messageId,
+    bigqueryResult,
     notificationResult
   };
 }
@@ -194,6 +296,7 @@ module.exports = {
   publishOutboxEvent,
   processNotificationEvent,
   processPendingOutboxEvents,
+  standardizeRegistrationEvent,
   REGISTRATION_TOPIC_NAME,
   NOTIFICATION_TOPIC_NAME
 };

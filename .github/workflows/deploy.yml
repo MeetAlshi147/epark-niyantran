@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 # Prevent conflicting concurrent deployments
 concurrency:
@@ -44,7 +45,7 @@ jobs:
   deploy:
     name: Build & Deploy to Google Cloud Run
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     permissions:
@@ -68,6 +69,19 @@ jobs:
         uses: google-github-actions/setup-gcloud@v2
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Verify & Provision Cloud Storage, Pub/Sub & BigQuery Resources
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_PROJECT_NUMBER: ${{ vars.GCP_PROJECT_NUMBER }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          GCS_BUCKET_NAME: ${{ vars.GCS_BUCKET_NAME || 'epark-vehicle-evidence-epark-niyantran-2026' }}
+          PUBSUB_TOPIC_REGISTRATION: ${{ vars.PUBSUB_TOPIC_REGISTRATION || 'vehicle-registration-events' }}
+          BIGQUERY_DATASET: ${{ vars.BIGQUERY_DATASET || 'parking_operations' }}
+          BIGQUERY_TABLE: ${{ vars.BIGQUERY_TABLE || 'registration_events' }}
+        run: |
+          chmod +x scripts/*.sh
+          bash scripts/provision-cloud-resources.sh
 
       - name: Configure Docker Authentication for Artifact Registry
         run: |
@@ -106,7 +120,23 @@ jobs:
             --cpu=1
             --timeout=60s
             --allow-unauthenticated
-            --set-env-vars=ALLOW_EPHEMERAL_DEMO_SQLITE=true
+          env_vars: |
+            ALLOW_EPHEMERAL_DEMO_SQLITE=true
+            GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026
+            ENABLE_PUBSUB=true
+            PUBSUB_TOPIC_REGISTRATION=vehicle-registration-events
+            ENABLE_BIGQUERY=false
+            BIGQUERY_DATASET=parking_operations
+            BIGQUERY_TABLE=registration_events
+            PII_HASH_SALT=epark-niyantran-privacy-salt-2026
+
+      - name: Execute Live End-to-End Cloud Integration Verification
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          BIGQUERY_DATASET: ${{ vars.BIGQUERY_DATASET || 'parking_operations' }}
+          BIGQUERY_TABLE: ${{ vars.BIGQUERY_TABLE || 'registration_events' }}
+        run: |
+          bash scripts/verify-cloud-integration.sh "${{ steps.deploy.outputs.url }}"
 
       - name: Verify Deployment & Output Details
         run: |

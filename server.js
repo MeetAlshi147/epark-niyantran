@@ -72,6 +72,9 @@ const {
   renderEntryEmailTemplate,
   sendEmailConfirmation
 } = require('./email');
+const {
+  checkBigQueryHealth
+} = require('./bigquery');
 
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -267,6 +270,7 @@ const server = http.createServer(async (req, res) => {
       const dbHealth = await db.checkHealth();
       const isUp = dbHealth.status === 'healthy';
       const isDemo = Boolean(process.env.ALLOW_EPHEMERAL_DEMO_SQLITE === 'true' && !db.isPostgres);
+      const bqHealth = await checkBigQueryHealth();
 
       return sendJson(res, isUp ? 200 : 503, {
         status: isUp ? 'UP' : 'DEGRADED',
@@ -283,6 +287,17 @@ const server = http.createServer(async (req, res) => {
           vahanEndpoint: 'https://api-platform.mastersindia.co/api/v2/sbt/VAHAN/',
           smsGateway: getApiSettings().sms.provider,
           paymentGateway: getApiSettings().payment.provider
+        },
+        cloudServices: {
+          storage: process.env.GCS_BUCKET_NAME
+            ? { mode: 'GCS', bucket: process.env.GCS_BUCKET_NAME, status: 'CONFIGURED' }
+            : { mode: 'LOCAL_DEMO', bucket: 'local-demo-store', status: 'UNCONFIGURED_FALLBACK' },
+          pubsub: {
+            mode: process.env.ENABLE_PUBSUB === 'true' ? 'GCP_PUBSUB' : 'LOCAL_OUTBOX',
+            topic: REGISTRATION_TOPIC_NAME,
+            status: process.env.ENABLE_PUBSUB === 'true' ? 'CONFIGURED' : 'DEMO_STANDALONE'
+          },
+          bigquery: bqHealth
         }
       });
     }
@@ -472,6 +487,20 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'private, max-age=300' });
       fs.createReadStream(resolvedTarget).pipe(res);
       return;
+    }
+
+    // ----------------------------------------------------
+    // API: Evidence Signed URL Generator
+    // ----------------------------------------------------
+    if (pathname === '/api/evidence/signed-url' && method === 'GET') {
+      const parsedUrl = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+      const objectPath = parsedUrl.searchParams.get('objectPath') || parsedUrl.searchParams.get('path');
+      if (!objectPath) {
+        return sendJson(res, 400, { success: false, error: 'Missing objectPath parameter' });
+      }
+      const bucketName = parsedUrl.searchParams.get('bucket') || process.env.GCS_BUCKET_NAME;
+      const urlInfo = await getEvidenceReadUrl(bucketName, objectPath);
+      return sendJson(res, 200, { success: true, ...urlInfo });
     }
 
     // Test SMS Dispatch (Admin Protected to prevent arbitrary SMS abuse)
@@ -933,24 +962,36 @@ const server = http.createServer(async (req, res) => {
           );
 
           // Record outbox event inside same transaction (Transactional Outbox Pattern)
+          const evtId = 'EVT-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
           await recordOutboxEvent(tx, {
             eventType: 'vehicle.registration.created',
             aggregateType: 'SESSION',
             aggregateId: sessionId,
             payload: {
-              event_id: 'EVT-' + Date.now(),
+              event_id: evtId,
               event_type: 'vehicle.registration.created',
+              registration_id: sessionId,
               session_id: sessionId,
+              plate_number: normalizedPlate,
               registration_number: normalizedPlate,
-              vehicle_id: normalizedPlate,
-              parking_zone: candidateSlot.zone,
+              verification_status: vahanCheck.exists ? 'VERIFIED' : 'UNVERIFIED',
+              parking_slot: candidateSlot.slot_id,
               parking_bay: candidateSlot.slot_id,
+              parking_zone: candidateSlot.zone,
+              vehicle_category: requestedCategory,
+              timestamp: entryTime,
               entry_timestamp: entryTime,
+              evidence_uri: uploadResult.uri || uploadResult.objectPath,
               evidence_object: uploadResult.uri || uploadResult.objectPath,
               driver_phone: driverPhone,
               driver_email: driverEmail,
               driver_contact_id: driverContact ? driverContact.contact_id : null,
-              vehicle_make_model: assignedModel
+              vehicle_make_model: assignedModel,
+              masked_driver_phone: maskPhoneNumber(driverPhone),
+              masked_driver_email: maskEmailAddress(driverEmail),
+              ocr_confidence: body.ocr_confidence ? parseFloat(body.ocr_confidence) : 0.95,
+              manual_correction: Boolean(body.manual_correction),
+              operator_id: operatorId
             }
           });
 
@@ -979,10 +1020,20 @@ const server = http.createServer(async (req, res) => {
 
       let notificationResult = null;
       let pubsubPublished = false;
+      let pubResult = null;
       if (outboxRecord) {
-        const pubResult = await publishOutboxEvent(outboxRecord);
+        pubResult = await publishOutboxEvent(outboxRecord);
         pubsubPublished = pubResult.pubsubPublished;
         notificationResult = pubResult.notificationResult;
+      }
+
+      let signedUrlInfo = null;
+      if (uploadResult.storageMode === 'GCS') {
+        try {
+          signedUrlInfo = await getEvidenceReadUrl(uploadResult.bucket, uploadResult.objectPath);
+        } catch (e) {
+          logger.warn(`Failed to generate signed URL: ${e.message}`);
+        }
       }
 
       return sendJson(res, 201, {
@@ -1010,13 +1061,20 @@ const server = http.createServer(async (req, res) => {
           vahan_source: vahanCheck.source,
           evidence_storage: {
             status: uploadResult.storageMode,
+            mode: uploadResult.storageMode,
             uri: uploadResult.uri,
             bucket: uploadResult.bucket,
-            object_path: uploadResult.objectPath
+            object_path: uploadResult.objectPath,
+            signed_url: signedUrlInfo ? signedUrlInfo.url : null
           },
           pubsub: {
             topic: REGISTRATION_TOPIC_NAME,
             published: pubsubPublished
+          },
+          bigquery: {
+            dataset: process.env.BIGQUERY_DATASET || 'parking_operations',
+            table: process.env.BIGQUERY_TABLE || 'registration_events',
+            status: pubResult?.bigqueryResult?.mode || 'LOCAL_ANALYTICS_BUFFER'
           },
           notifications: {
             sms_status: notificationResult?.results?.sms ? (notificationResult.results.sms.status || 'SENT') : 'SKIPPED',
