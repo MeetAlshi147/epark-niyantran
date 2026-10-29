@@ -276,30 +276,41 @@ test('Payment Verification: concurrent verification requests cannot double-compl
 test('Slot Allocation: concurrent entry allocation guarantees no double-booking', async () => {
   const { db } = require('../database');
 
+  const plate1 = 'MH12CC1111';
+  const plate2 = 'MH12CC2222';
+
+  // Pre-test cleanup: ensure no stale active sessions or slot locks
+  await db.run('DELETE FROM evidence WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate IN (?, ?))', plate1, plate2);
+  await db.run('DELETE FROM notifications WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate IN (?, ?))', plate1, plate2);
+  await db.run('DELETE FROM sessions WHERE vehicle_plate IN (?, ?)', plate1, plate2);
+  await db.run('DELETE FROM vehicles WHERE plate IN (?, ?)', plate1, plate2);
+
   // Allocate all 2W slots except one to create high concurrency contention
   await db.run('UPDATE slots SET is_occupied = 1 WHERE category = ?', '2W');
   await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', '2W-01');
 
-  const p1 = makeRequest('POST', '/api/sessions/entry', {
-    plate: 'MH12CC1111',
-    category: '2W'
-  });
-  const p2 = makeRequest('POST', '/api/sessions/entry', {
-    plate: 'MH12CC2222',
-    category: '2W'
-  });
+  try {
+    const p1 = makeRequest('POST', '/api/sessions/entry', {
+      plate: plate1,
+      category: '2W'
+    });
+    const p2 = makeRequest('POST', '/api/sessions/entry', {
+      plate: plate2,
+      category: '2W'
+    });
 
-  const [res1, res2] = await Promise.all([p1, p2]);
-  const statuses = [res1.statusCode, res2.statusCode].sort();
+    const [res1, res2] = await Promise.all([p1, p2]);
+    const statuses = [res1.statusCode, res2.statusCode].sort();
 
-  // Exactly one must succeed with 201; the other must receive 409 or 422
-  assert.strictEqual(statuses[0], 201, 'One request must succeed in claiming the slot');
-  assert.ok([409, 422].includes(statuses[1]), 'Second concurrent request must be safely rejected');
-
-  // Clean up in foreign-key order
-  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE category = ?', '2W');
-  await db.run('DELETE FROM evidence WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate IN (?, ?))', 'MH12CC1111', 'MH12CC2222');
-  await db.run('DELETE FROM notifications WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate IN (?, ?))', 'MH12CC1111', 'MH12CC2222');
-  await db.run('DELETE FROM sessions WHERE vehicle_plate IN (?, ?)', 'MH12CC1111', 'MH12CC2222');
-  await db.run('DELETE FROM vehicles WHERE plate IN (?, ?)', 'MH12CC1111', 'MH12CC2222');
+    // Exactly one must succeed with 201; the other must receive 409 or 422
+    assert.strictEqual(statuses[0], 201, 'One request must succeed in claiming the slot');
+    assert.ok([409, 422].includes(statuses[1]), 'Second concurrent request must be safely rejected');
+  } finally {
+    // Clean up in foreign-key order
+    await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE category = ?', '2W');
+    await db.run('DELETE FROM evidence WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate IN (?, ?))', plate1, plate2);
+    await db.run('DELETE FROM notifications WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate IN (?, ?))', plate1, plate2);
+    await db.run('DELETE FROM sessions WHERE vehicle_plate IN (?, ?)', plate1, plate2);
+    await db.run('DELETE FROM vehicles WHERE plate IN (?, ?)', plate1, plate2);
+  }
 });
