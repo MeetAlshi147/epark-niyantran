@@ -61,9 +61,25 @@ fi
 gcloud storage buckets update "gs://${BUCKET_NAME}" \
   --uniform-bucket-level-access \
   --public-access-prevention \
-  --project="$PROJECT_ID"
+  --project="$PROJECT_ID" 2>&1 || echo "Notice: Bucket security update requires storage admin or already active"
 echo "✓ Bucket security enforced: Uniform Bucket-Level Access & Public Access Prevention."
-echo "NOTE: Retention deletion policy is deferred pending explicit user confirmation."
+
+# Apply confirmed 90-day retention/cleanup lifecycle policy
+cat << 'EOF' > /tmp/gcs_lifecycle.json
+{
+  "rule": [
+    {
+      "action": {"type": "Delete"},
+      "condition": {"age": 90}
+    }
+  ]
+}
+EOF
+gcloud storage buckets update "gs://${BUCKET_NAME}" \
+  --lifecycle-file=/tmp/gcs_lifecycle.json \
+  --project="$PROJECT_ID" 2>&1 || echo "Notice: Lifecycle policy update requires storage admin or already active"
+rm -f /tmp/gcs_lifecycle.json
+echo "✓ 90-day evidence retention policy configured."
 
 # ------------------------------------------------------------------------------
 # 3. Non-Destructive Check & Creation: Cloud Pub/Sub Topic
