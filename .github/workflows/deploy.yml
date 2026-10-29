@@ -70,19 +70,6 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
-      - name: Verify & Provision Cloud Storage, Pub/Sub & BigQuery Resources
-        env:
-          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-          GCP_PROJECT_NUMBER: ${{ vars.GCP_PROJECT_NUMBER }}
-          GCP_REGION: ${{ vars.GCP_REGION }}
-          GCS_BUCKET_NAME: ${{ vars.GCS_BUCKET_NAME || 'epark-vehicle-evidence-epark-niyantran-2026' }}
-          PUBSUB_TOPIC_REGISTRATION: ${{ vars.PUBSUB_TOPIC_REGISTRATION || 'vehicle-registration-events' }}
-          BIGQUERY_DATASET: ${{ vars.BIGQUERY_DATASET || 'parking_operations' }}
-          BIGQUERY_TABLE: ${{ vars.BIGQUERY_TABLE || 'registration_events' }}
-        run: |
-          chmod +x scripts/*.sh
-          bash scripts/provision-cloud-resources.sh
-
       - name: Configure Docker Authentication for Artifact Registry
         run: |
           gcloud auth configure-docker ${{ vars.GCP_REGION }}-docker.pkg.dev --quiet
@@ -125,6 +112,7 @@ jobs:
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026
             ENABLE_PUBSUB=true
             PUBSUB_TOPIC_REGISTRATION=vehicle-registration-events
+            BIGQUERY_INGESTION_MODE=pubsub_subscription
             ENABLE_BIGQUERY=false
             BIGQUERY_DATASET=parking_operations
             BIGQUERY_TABLE=registration_events
@@ -136,6 +124,7 @@ jobs:
           BIGQUERY_DATASET: ${{ vars.BIGQUERY_DATASET || 'parking_operations' }}
           BIGQUERY_TABLE: ${{ vars.BIGQUERY_TABLE || 'registration_events' }}
         run: |
+          chmod +x scripts/*.sh
           bash scripts/verify-cloud-integration.sh "${{ steps.deploy.outputs.url }}"
 
       - name: Verify Deployment & Output Details

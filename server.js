@@ -48,7 +48,8 @@ const {
 const {
   validateImagePayload,
   uploadVehicleEvidence,
-  getEvidenceReadUrl
+  getEvidenceReadUrl,
+  deleteEvidenceObject
 } = require('./storage');
 const {
   recordOutboxEvent,
@@ -998,6 +999,9 @@ const server = http.createServer(async (req, res) => {
           targetSlot = candidateSlot;
         });
       } catch (allocErr) {
+        if (uploadResult && uploadResult.storageMode === 'GCS') {
+          deleteEvidenceObject(uploadResult.bucket, uploadResult.objectPath).catch(() => {});
+        }
         if (allocErr.statusCode) {
           return sendJson(res, allocErr.statusCode, { success: false, error: allocErr.message });
         }

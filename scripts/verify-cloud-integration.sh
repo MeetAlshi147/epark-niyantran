@@ -138,6 +138,8 @@ sleep 15
 BQ_QUERY="SELECT event_id, registration_id, plate_number, verification_status, parking_slot, evidence_uri, masked_driver_phone, masked_driver_email, created_at FROM \`${PROJECT_ID}.${DATASET_ID}.${VIEW_ID}\` WHERE registration_id = '${SESSION_ID}'"
 
 echo "  Executing: $BQ_QUERY"
+echo "  (You can also run this query in BigQuery Console or Cloud Shell):"
+echo "  $BQ_QUERY"
 BQ_ROWS=$(bq query --use_legacy_sql=false --format=json --project_id="$PROJECT_ID" "$BQ_QUERY" 2>/dev/null || echo "[]")
 echo "  BigQuery Result: $BQ_ROWS"
 

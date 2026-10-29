@@ -7,6 +7,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const logger = require('./logger');
 
 let StorageClient = null;
@@ -70,7 +71,8 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
   const day = String(now.getDate()).padStart(2, '0');
   
   const ext = (mimeType === 'image/png') ? 'png' : (mimeType === 'image/webp' ? 'webp' : 'jpg');
-  const filename = isCropped ? `cropped_plate_${Date.now()}.${ext}` : `evidence_${captureType.toLowerCase()}_${Date.now()}.${ext}`;
+  const randToken = crypto.randomBytes(6).toString('hex');
+  const filename = isCropped ? `cropped_plate_${Date.now()}_${randToken}.${ext}` : `evidence_${captureType.toLowerCase()}_${Date.now()}_${randToken}.${ext}`;
   const gcsObjectPath = `vehicle-evidence/${year}/${month}/${day}/${sessionId}/${filename}`;
 
   // If GCS bucket is configured and SDK available, attempt real GCS upload
@@ -171,10 +173,31 @@ async function getEvidenceReadUrl(bucketName, objectPath) {
   };
 }
 
+/**
+ * Delete evidence object from GCS to prevent abandoned orphaned objects if registration fails
+ */
+async function deleteEvidenceObject(bucketName, objectPath) {
+  if (!bucketName || !objectPath || !StorageClient || process.env.NODE_ENV === 'test') {
+    return;
+  }
+  try {
+    const storage = new StorageClient({
+      projectId: process.env.GCP_PROJECT_ID || 'epark-niyantran-2026'
+    });
+    const bucket = storage.bucket(bucketName);
+    const file = bucket.file(objectPath);
+    await file.delete({ ignoreNotFound: true });
+    logger.info(`Cleaned up abandoned evidence object: gs://${bucketName}/${objectPath}`);
+  } catch (err) {
+    logger.warn(`Failed to clean up evidence object gs://${bucketName}/${objectPath}: ${err.message}`);
+  }
+}
+
 module.exports = {
   validateImagePayload,
   uploadVehicleEvidence,
   getEvidenceReadUrl,
+  deleteEvidenceObject,
   MAX_IMAGE_SIZE_BYTES,
   ALLOWED_MIME_TYPES
 };
