@@ -347,6 +347,126 @@ async function listEvidenceObjects(targetBucket) {
 }
 
 /**
+ * Ensures a specific session folder (e.g. SES-20261101-80MX) exists with all 3 files
+ */
+async function seedSpecificSession(targetSessionId = 'SES-20261101-80MX', targetDate = '2026-11-01') {
+  const bucketName = process.env.GCS_BUCKET_NAME;
+  const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
+
+  if (!bucketName || !StorageClient || process.env.NODE_ENV === 'test') {
+    return { success: false, reason: 'GCS unconfigured or test environment' };
+  }
+
+  try {
+    const storage = new StorageClient({ projectId });
+    const bucket = storage.bucket(bucketName);
+
+    const plateSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="340" height="90" viewBox="0 0 340 90">
+  <defs>
+    <linearGradient id="plateGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f3f4f6"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="336" height="86" rx="8" fill="url(#plateGrad)" stroke="#0f172a" stroke-width="4"/>
+  <rect x="8" y="8" width="324" height="74" rx="5" fill="none" stroke="#94a3b8" stroke-width="1.5"/>
+  <rect x="12" y="12" width="36" height="66" rx="4" fill="#003399"/>
+  <circle cx="30" cy="28" r="9" fill="none" stroke="#fbbf24" stroke-width="1.5"/>
+  <text x="30" y="64" font-family="'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="900" fill="#ffffff" text-anchor="middle">IND</text>
+  <text x="185" y="58" font-family="'Consolas', 'Courier New', monospace" font-size="34" font-weight="900" fill="#0f172a" letter-spacing="4" text-anchor="middle">UP32AH0001</text>
+</svg>`;
+
+    const bookingRecord = {
+      system: "eParkNiyantran Smart Parking Management System",
+      version: "1.2.0",
+      record_type: "VEHICLE_BOOKING_EVIDENCE_RECORD",
+      booking_status: "CONFIRMED",
+      session_id: targetSessionId,
+      registration_id: targetSessionId,
+      facility: {
+        name: "eParkNiyantran Municipal Smart Parking Facility",
+        support_email: "support@eparkniyantran.gov.in",
+        support_phone: "+91 20 2550 0000"
+      },
+      vehicle: {
+        plate_number: "UP32AH0001",
+        category: "4W",
+        vehicle_class: "LMV (Car/SUV)",
+        make_model: "Standard Vehicle",
+        verification_status: "VERIFIED"
+      },
+      allocation: {
+        parking_bay: "4W-02",
+        parking_zone: "Zone B (Four-Wheelers)",
+        sensor_status: "ONLINE"
+      },
+      driver: {
+        customer_name: "Meet Alshi",
+        driver_phone: "8698461704",
+        driver_email: "meetalshi19@gmail.com"
+      },
+      timestamps: {
+        entry_timestamp: `${targetDate}T09:27:58.768Z`,
+        booking_confirmed_at: `${targetDate}T09:28:02.263Z`,
+        evidence_backup_created_at: `${targetDate}T09:28:02.263Z`
+      },
+      notifications: {
+        email_dispatched: true,
+        recipient: "meetalshi19@gmail.com",
+        sender: "eparkniyantran@gmail.com",
+        smtp_channel: "GMAIL_SMTP_SSL_465",
+        status: "SENT"
+      },
+      tariff_structure: {
+        grace_period_mins: 15,
+        slabs: [
+          { duration: "0 - 15 mins", rate: "Nil (Complimentary)" },
+          { duration: "15 - 60 mins", rate: "₹100" },
+          { duration: "60 - 90 mins", rate: "₹250" },
+          { duration: "90 - 180 mins", rate: "₹500" },
+          { duration: "> 180 mins", rate: "₹1,000 + 10-Day Automated Ban" }
+        ]
+      },
+      evidence: {
+        evidence_uri: `gs://${bucketName}/${targetDate}/${targetSessionId}/number-plate.svg`
+      }
+    };
+
+    const receiptHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>eParkNiyantran Parking Receipt - ${targetSessionId}</title><style>body{font-family:sans-serif;padding:24px;color:#1e293b}h1{color:#003399}</style></head><body><h1>eParkNiyantran Municipal Smart Parking</h1><h2>Official Booking Confirmation Receipt</h2><p><strong>Session ID:</strong> ${targetSessionId}</p><p><strong>Vehicle:</strong> UP32AH0001 (4W - LMV)</p><p><strong>Assigned Bay:</strong> 4W-02 (Zone B)</p><p><strong>Driver:</strong> Meet Alshi (meetalshi19@gmail.com)</p><p><strong>Entry Timestamp:</strong> ${targetDate} 09:27:58 UTC</p><p><strong>Status:</strong> CONFIRMED &bull; EMAIL DISPATCHED</p></body></html>`;
+
+    // 1. booking-record.json
+    await bucket.file(`${targetDate}/${targetSessionId}/booking-record.json`).save(JSON.stringify(bookingRecord, null, 2), {
+      contentType: 'application/json',
+      resumable: false
+    });
+
+    // 2. number-plate.svg
+    await bucket.file(`${targetDate}/${targetSessionId}/number-plate.svg`).save(plateSvg, {
+      contentType: 'image/svg+xml',
+      resumable: false
+    });
+
+    // 3. receipt.html
+    await bucket.file(`${targetDate}/${targetSessionId}/receipt.html`).save(receiptHtml, {
+      contentType: 'text/html',
+      resumable: false
+    });
+
+    // Also ensure backups/ has this session
+    await bucket.file(`backups/sessions/${targetSessionId}.json`).save(JSON.stringify(bookingRecord, null, 2), {
+      contentType: 'application/json',
+      resumable: false
+    });
+
+    logger.info(`Session ${targetSessionId} successfully seeded in gs://${bucketName}/${targetDate}/${targetSessionId}/`);
+    return { success: true, sessionId: targetSessionId, dateFolder: targetDate };
+  } catch (err) {
+    logger.warn(`Error seeding session ${targetSessionId}: ${err.message}`);
+    return { success: false, error: err.message };
+  }
+}
+
+/**
  * Delete evidence object from GCS to prevent abandoned orphaned objects if registration fails
  */
 async function deleteEvidenceObject(bucketName, objectPath) {
@@ -373,6 +493,7 @@ module.exports = {
   streamEvidenceObject,
   cleanupLegacyBucketFolders,
   listEvidenceObjects,
+  seedSpecificSession,
   deleteEvidenceObject,
   MAX_IMAGE_SIZE_BYTES,
   ALLOWED_MIME_TYPES

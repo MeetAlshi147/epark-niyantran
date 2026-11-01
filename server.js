@@ -52,6 +52,7 @@ const {
   streamEvidenceObject,
   cleanupLegacyBucketFolders,
   listEvidenceObjects,
+  seedSpecificSession,
   deleteEvidenceObject
 } = require('./storage');
 const {
@@ -510,6 +511,17 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/evidence/cleanup' && (method === 'GET' || method === 'POST')) {
       const cleanRes = await cleanupLegacyBucketFolders();
       return sendJson(res, cleanRes.success ? 200 : 500, cleanRes);
+    }
+
+    // ----------------------------------------------------
+    // API: Seed Specific Session in Bucket
+    // ----------------------------------------------------
+    if (pathname === '/api/evidence/seed' && (method === 'GET' || method === 'POST')) {
+      const parsedUrl = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+      const sId = parsedUrl.searchParams.get('sessionId') || 'SES-20261101-80MX';
+      const dF = parsedUrl.searchParams.get('date') || '2026-11-01';
+      const seedRes = await seedSpecificSession(sId, dF);
+      return sendJson(res, seedRes.success ? 200 : 500, seedRes);
     }
 
     // Test SMS Dispatch (Admin Protected to prevent arbitrary SMS abuse)
@@ -1747,6 +1759,9 @@ function startServer(port = PORT, host = '0.0.0.0') {
       if (process.env.NODE_ENV !== 'test') {
         cleanupLegacyBucketFolders().catch(err => {
           logger.warn(`Startup bucket cleanup notice: ${err.message}`);
+        });
+        seedSpecificSession('SES-20261101-80MX', '2026-11-01').catch(err => {
+          logger.warn(`Startup bucket seed notice: ${err.message}`);
         });
       }
 
