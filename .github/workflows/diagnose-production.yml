@@ -30,6 +30,11 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
+      - name: Pre-install Cloud Run Proxy Component
+        run: |
+          echo "Pre-installing cloud-run-proxy component..."
+          gcloud components install cloud-run-proxy --quiet || true
+
       - name: Test Cloud Run Proxy & Internal Diagnostics
         run: |
           echo "================================================================="
@@ -41,9 +46,9 @@ jobs:
             --port=8088 &
           PROXY_PID=$!
 
-          echo "Waiting up to 30s for proxy to become ready on port 8088..."
+          echo "Waiting for proxy to become ready on port 8088..."
           READY=false
-          for i in {1..30}; do
+          for i in {1..60}; do
             if curl -s -m 2 http://localhost:8088/health >/dev/null 2>&1; then
               echo "✓ Proxy is ready and responding on port 8088 (attempt $i)."
               READY=true
@@ -53,7 +58,8 @@ jobs:
           done
 
           if [ "$READY" != "true" ]; then
-            echo "❌ Proxy failed to become ready in 30 seconds."
+            echo "❌ Proxy failed to become ready in 60 seconds."
+            kill $PROXY_PID 2>/dev/null || true
             exit 1
           fi
 
@@ -74,5 +80,16 @@ jobs:
           echo "================================================================="
           DIAG_AUTH=$(curl -s -H "X-Diagnostic-Token: epark-diag-secure-2026" "http://localhost:8088/diagnostic?test_auth=true")
           echo "$DIAG_AUTH" | jq .
+
+          echo "================================================================="
+          echo "--> [4] Testing Controlled Email Delivery via Simulated Pub/Sub Push..."
+          echo "================================================================="
+          EVENT_JSON='{"session_id":"SES-DIAG-LIVE-VERIFY-001","driver_email":"eparkniyantran@gmail.com","plate":"MH12DE9999","parking_bay":"4W-01","parking_zone":"Zone B","make_model":"Diagnostic Test Vehicle"}'
+          B64_DATA=$(echo -n "$EVENT_JSON" | base64)
+          PUBSUB_BODY=$(jq -n --arg d "$B64_DATA" '{"message":{"data":$d,"messageId":"MSG-DIAG-001"}}')
+          
+          curl -s -i -X POST http://localhost:8088/ \
+            -H "Content-Type: application/json" \
+            -d "$PUBSUB_BODY"
 
           kill $PROXY_PID 2>/dev/null || true
