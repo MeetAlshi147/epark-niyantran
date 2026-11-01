@@ -46,6 +46,7 @@ coverage/
 # Temporary evidence captures & scratch files
 temp/
 tmp/
+.secure_staging/
 
 # OCR language models & runtime cache
 *.traineddata

@@ -30,10 +30,10 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
-      - name: Enable Required APIs
+      - name: Check Secret Manager API Status
         run: |
-          echo "Enabling secretmanager.googleapis.com..."
-          gcloud services enable secretmanager.googleapis.com --project="${{ vars.GCP_PROJECT_ID }}"
+          echo "Checking Secret Manager API status..."
+          gcloud secrets list --project="${{ vars.GCP_PROJECT_ID }}" --limit=1 || echo "ℹ Cannot list secrets or API not enabled yet."
 
       - name: Provision Dedicated Runtime Service Account (epark-run-app)
         run: |

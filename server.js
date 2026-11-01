@@ -914,9 +914,9 @@ const server = http.createServer(async (req, res) => {
         await db.transaction(async (tx) => {
           let candidateSlot = null;
           if (body.slot_id) {
-            candidateSlot = await tx.get('SELECT * FROM slots WHERE slot_id = ? AND is_occupied = 0', body.slot_id);
+            candidateSlot = await tx.get('SELECT * FROM slots WHERE slot_id = ? AND is_occupied = 0 FOR UPDATE', body.slot_id);
           } else {
-            candidateSlot = await tx.get('SELECT * FROM slots WHERE category = ? AND is_occupied = 0 ORDER BY slot_id ASC LIMIT 1', requestedCategory);
+            candidateSlot = await tx.get('SELECT * FROM slots WHERE category = ? AND is_occupied = 0 ORDER BY slot_id ASC LIMIT 1 FOR UPDATE', requestedCategory);
           }
 
           if (!candidateSlot) {

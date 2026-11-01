@@ -100,7 +100,7 @@ if (isPostgres) {
     connectionString: DATABASE_URL,
     max: parseInt(process.env.DB_POOL_MAX, 10) || 5,
     idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 5000,
+    connectionTimeoutMillis: 10000, // 10s accommodates Neon serverless cold wake
     ssl: resolvePostgresSslConfig(DATABASE_URL)
   });
 
@@ -141,6 +141,45 @@ function initSqlite() {
   }
 }
 
+// Helper to identify transient network or cold-start wake errors from Neon serverless compute
+function isTransientNeonError(err) {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  const code = err.code || '';
+  return (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNREFUSED' ||
+    code === '57P01' || // terminating connection due to administrator command (Neon scale-to-zero)
+    code === '57P02' || // crash shutdown
+    code === '08006' || // connection failure
+    code === '08001' || // unable to establish connection
+    code === '08004' || // server rejected connection
+    msg.includes('connection terminated') ||
+    msg.includes('client was closed') ||
+    msg.includes('connection timeout') ||
+    msg.includes('timeout exceeded')
+  );
+}
+
+// Bounded retry with exponential backoff and jitter for idempotent read queries
+async function queryWithWakeRetry(pool, pgSql, cleanParams, maxRetries = 2) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await pool.query(pgSql, cleanParams);
+    } catch (err) {
+      attempt++;
+      if (attempt > maxRetries || !isTransientNeonError(err)) {
+        throw err;
+      }
+      const backoffMs = Math.min(1000, Math.pow(2, attempt) * 200 + Math.floor(Math.random() * 100));
+      logger.warn(`[Neon PostgreSQL] Transient connection/wake error on read query (attempt ${attempt}/${maxRetries}): ${err.message}. Retrying in ${backoffMs}ms...`);
+      await new Promise(res => setTimeout(res, backoffMs));
+    }
+  }
+}
+
 /**
  * Unified Async Database Interface
  */
@@ -152,7 +191,7 @@ const db = {
     const cleanParams = normalizeParams(params);
     if (isPostgres) {
       const pgSql = convertPlaceholders(sql);
-      const res = await pgPool.query(pgSql, cleanParams);
+      const res = await queryWithWakeRetry(pgPool, pgSql, cleanParams);
       return res.rows[0];
     } else {
       const sqliteSql = cleanSqlForEngine(sql, false);
@@ -164,7 +203,7 @@ const db = {
     const cleanParams = normalizeParams(params);
     if (isPostgres) {
       const pgSql = convertPlaceholders(sql);
-      const res = await pgPool.query(pgSql, cleanParams);
+      const res = await queryWithWakeRetry(pgPool, pgSql, cleanParams);
       return res.rows;
     } else {
       const sqliteSql = cleanSqlForEngine(sql, false);
@@ -199,6 +238,7 @@ const db = {
   async transaction(callback) {
     if (isPostgres) {
       const client = await pgPool.connect();
+      let hasError = false;
       try {
         await client.query('BEGIN');
         const txWrapper = {
@@ -222,10 +262,20 @@ const db = {
         await client.query('COMMIT');
         return result;
       } catch (err) {
-        await client.query('ROLLBACK');
+        hasError = true;
+        try {
+          await client.query('ROLLBACK');
+        } catch (rbErr) {
+          logger.warn('Failed to rollback PostgreSQL transaction (connection likely dropped)', rbErr.message);
+        }
         throw err;
       } finally {
-        client.release();
+        if (hasError) {
+          // If transaction failed or client dropped, destroy/purge connection from pool
+          client.release(true);
+        } else {
+          client.release();
+        }
       }
     } else {
       sqliteDb.exec('BEGIN IMMEDIATE');

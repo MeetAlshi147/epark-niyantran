@@ -79,13 +79,54 @@ console.log(`Connection Target: ${maskConnectionUrl(rawUrl)}`);
 console.log(`Operation Mode:    ${operationMode.toUpperCase()}`);
 console.log('=================================================================');
 
-const pool = new Pool({
-  connectionString: rawUrl,
-  max: 3,
-  connectionTimeoutMillis: 10000, // 10s accommodates Neon serverless cold wake
-  idleTimeoutMillis: 15000,
-  ssl: { rejectUnauthorized: false }
-});
+const dns = require('node:dns');
+
+async function createPgPool(connStr) {
+  try {
+    const parsed = new URL(connStr);
+    const isResolvable = await new Promise((res) => {
+      dns.lookup(parsed.hostname, (err) => res(!err));
+    });
+
+    if (isResolvable) {
+      return new Pool({
+        connectionString: connStr,
+        max: 3,
+        connectionTimeoutMillis: 10000,
+        idleTimeoutMillis: 15000,
+        ssl: { rejectUnauthorized: false }
+      });
+    }
+
+    // Robust DNS fallback for developer machines where local ISP DNS drops dynamic Neon domains
+    const resolver = new dns.promises.Resolver();
+    resolver.setServers(['8.8.8.8', '1.1.1.1']);
+    const ips = await resolver.resolve4(parsed.hostname);
+
+    return new Pool({
+      host: ips[0],
+      port: parsed.port ? parseInt(parsed.port, 10) : 5432,
+      user: decodeURIComponent(parsed.username),
+      password: decodeURIComponent(parsed.password),
+      database: parsed.pathname ? parsed.pathname.slice(1) : 'neondb',
+      max: 3,
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 15000,
+      ssl: {
+        servername: parsed.hostname,
+        rejectUnauthorized: false
+      }
+    });
+  } catch (_) {
+    return new Pool({
+      connectionString: connStr,
+      max: 3,
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 15000,
+      ssl: { rejectUnauthorized: false }
+    });
+  }
+}
 
 const REQUIRED_TABLES = [
   'audit_events',
@@ -102,6 +143,7 @@ const REQUIRED_TABLES = [
 ];
 
 async function run() {
+  const pool = await createPgPool(rawUrl);
   const client = await pool.connect();
 
   try {
