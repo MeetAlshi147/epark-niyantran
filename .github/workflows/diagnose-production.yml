@@ -1,0 +1,99 @@
+name: Diagnose Production GCP Resources
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: production-diagnosis
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    name: Inspect Production GCP & Cloud Run
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Authenticate to Google Cloud via WIF
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER || vars.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT || vars.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Inspect Cloud Run Services & Revisions
+        run: |
+          echo "================================================================="
+          echo "1. Cloud Run: send-parking-entry-email Configuration"
+          echo "================================================================="
+          gcloud run services describe send-parking-entry-email \
+            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
+            --format="yaml(status.url,status.traffic,spec.template.spec.serviceAccountName,spec.template.spec.containers[0].image,spec.template.spec.containers[0].env,spec.template.spec.containers[0].resources)" || true
+          
+          echo "================================================================="
+          echo "2. Active Revision: send-parking-entry-email-00014-5bs"
+          echo "================================================================="
+          gcloud run revisions describe send-parking-entry-email-00014-5bs \
+            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
+            --format="yaml(metadata.name,spec.serviceAccountName,spec.containers[0].image,spec.containers[0].env)" || true
+
+          echo "================================================================="
+          echo "3. Cloud Run Service IAM Policy (Who can invoke)"
+          echo "================================================================="
+          gcloud run services get-iam-policy send-parking-entry-email \
+            --region="${{ vars.GCP_REGION || 'asia-south1' }}" || true
+
+      - name: Inspect Secret Manager Configurations
+        run: |
+          echo "================================================================="
+          echo "4. Secret Manager Secrets & Versions"
+          echo "================================================================="
+          gcloud secrets list --format="table(name,replication.automatic,createTime)" || true
+          
+          for s in parking-email-sender parking-email-password parking-email-diagnostic-token; do
+            echo "--- Secret: $s ---"
+            gcloud secrets versions list "$s" --format="table(name,state,createTime,destroyTime)" 2>/dev/null || echo "Secret $s not found"
+          done
+
+      - name: Inspect Pub/Sub Topics & Subscriptions
+        run: |
+          echo "================================================================="
+          echo "5. Pub/Sub Topics"
+          echo "================================================================="
+          gcloud pubsub topics list || true
+
+          echo "================================================================="
+          echo "6. Pub/Sub Subscriptions"
+          echo "================================================================="
+          gcloud pubsub subscriptions list || true
+
+          for sub in $(gcloud pubsub subscriptions list --format="value(name)" 2>/dev/null || true); do
+            echo "--- Subscription: $sub ---"
+            gcloud pubsub subscriptions describe "$sub" \
+              --format="yaml(name,topic,pushConfig,ackDeadlineSeconds,retryPolicy,deadLetterPolicy)" || true
+          done
+
+      - name: Inspect Cloud Logging (Recent Events)
+        run: |
+          echo "================================================================="
+          echo "7. Recent Logs: send-parking-entry-email"
+          echo "================================================================="
+          gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="send-parking-entry-email"' \
+            --limit=50 \
+            --format="table(timestamp,severity,textPayload,jsonPayload.message)" || true
+
+          echo "================================================================="
+          echo "8. Recent Logs: epark-niyantran"
+          echo "================================================================="
+          gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="epark-niyantran"' \
+            --limit=30 \
+            --format="table(timestamp,severity,textPayload,jsonPayload.message)" || true
