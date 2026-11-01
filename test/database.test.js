@@ -195,7 +195,7 @@ function createMockPgPool(overrides = {}) {
         }
         return { rows };
       }
-      if (sql.includes('tc.constraint_type = \'FOREIGN KEY\'')) {
+      if (sql.includes('pg_constraint') || sql.includes('tc.constraint_type = \'FOREIGN KEY\'')) {
         const fks = overrides.foreignKeys || REQUIRED_PG_SCHEMA.foreignKeys;
         return {
           rows: fks.map(f => ({

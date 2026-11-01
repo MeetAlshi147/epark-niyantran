@@ -539,25 +539,50 @@ async function verifyPostgreSqlSchema(pool) {
     throw new Error(`[Schema Validation Failed] Critical column discrepancies:\n - ${columnErrors.join('\n - ')}`);
   }
 
-  // 3. Verify critical foreign-key relationships
-  const fkRes = await pool.query(`
-    SELECT
-      tc.table_name,
-      kcu.column_name,
-      ccu.table_name AS foreign_table_name,
-      ccu.column_name AS foreign_column_name
-    FROM information_schema.table_constraints AS tc
-    JOIN information_schema.key_column_usage AS kcu
-      ON tc.constraint_name = kcu.constraint_name
-      AND tc.table_schema = kcu.table_schema
-    JOIN information_schema.constraint_column_usage AS ccu
-      ON ccu.constraint_name = tc.constraint_name
-      AND ccu.table_schema = tc.table_schema
-    WHERE tc.constraint_type = 'FOREIGN KEY'
-      AND tc.table_schema = 'public';
-  `);
+  // 3. Verify critical foreign-key relationships (using pg_catalog.pg_constraint canonical catalog)
+  let fkRows = [];
+  try {
+    const fkCatalogRes = await pool.query(`
+      SELECT
+        cl.relname AS table_name,
+        a.attname AS column_name,
+        clf.relname AS foreign_table_name,
+        af.attname AS foreign_column_name
+      FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_class cl ON cl.oid = c.conrelid
+      JOIN pg_catalog.pg_class clf ON clf.oid = c.confrelid
+      JOIN pg_catalog.pg_attribute a ON a.attnum = ANY(c.conkey) AND a.attrelid = c.conrelid
+      JOIN pg_catalog.pg_attribute af ON af.attnum = ANY(c.confkey) AND af.attrelid = c.confrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.connamespace
+      WHERE c.contype = 'f' AND n.nspname = 'public';
+    `);
+    fkRows = fkCatalogRes.rows;
+  } catch (err) {
+    logger.warn('[PostgreSQL Schema Verifier] pg_constraint catalog query encountered error, attempting information_schema fallback:', err.message);
+  }
 
-  const existingFks = new Set(fkRes.rows.map(r =>
+  // Fallback to information_schema if catalog query returned no rows
+  if (!fkRows || fkRows.length === 0) {
+    const fkRes = await pool.query(`
+      SELECT
+        tc.table_name,
+        kcu.column_name,
+        ccu.table_name AS foreign_table_name,
+        ccu.column_name AS foreign_column_name
+      FROM information_schema.table_constraints AS tc
+      JOIN information_schema.key_column_usage AS kcu
+        ON tc.constraint_name = kcu.constraint_name
+        AND tc.table_schema = kcu.table_schema
+      JOIN information_schema.constraint_column_usage AS ccu
+        ON ccu.constraint_name = tc.constraint_name
+        AND ccu.table_schema = tc.table_schema
+      WHERE tc.constraint_type = 'FOREIGN KEY'
+        AND tc.table_schema = 'public';
+    `);
+    fkRows = fkRes.rows;
+  }
+
+  const existingFks = new Set(fkRows.map(r =>
     `${r.table_name}.${r.column_name}->${r.foreign_table_name}.${r.foreign_column_name}`
   ));
 
