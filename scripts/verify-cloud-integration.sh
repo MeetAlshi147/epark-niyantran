@@ -22,10 +22,14 @@ set -euo pipefail
 SERVICE_URL=""
 MODE="readonly"
 AUTO_CLEANUP="true"
+REQUIRE_POSTGRES="false"
 
 # Parse arguments
 for arg in "$@"; do
   case "$arg" in
+    --require-postgres)
+      REQUIRE_POSTGRES="true"
+      ;;
     --live-booking-test)
       MODE="live-booking-test"
       ;;
@@ -57,7 +61,7 @@ MODE_UPPER=$(echo "$MODE" | tr '[:lower:]' '[:upper:]')
 echo "================================================================="
 echo "eParkNiyantran Cloud Integration Verifier"
 echo "Target Service:  $SERVICE_URL"
-echo "Execution Mode:  $MODE_UPPER"
+echo "Execution Mode:  $MODE_UPPER (Require Postgres: $REQUIRE_POSTGRES)"
 echo "BigQuery Target: ${PROJECT_ID}.${DATASET_ID}.${VIEW_ID}"
 echo "================================================================="
 
@@ -71,17 +75,31 @@ echo "Health Response: $HEALTH_JSON"
 SERVICE_STATUS=$(echo "$HEALTH_JSON" | jq -r '.status // "DOWN"')
 DB_STATUS=$(echo "$HEALTH_JSON" | jq -r '.database.status // "unknown"')
 DB_DRIVER=$(echo "$HEALTH_JSON" | jq -r '.database.driver // "unknown"')
+DEMO_MODE=$(echo "$HEALTH_JSON" | jq -r '.demoMode // false')
 STORAGE_MODE=$(echo "$HEALTH_JSON" | jq -r '.cloudServices.storage.mode // "UNKNOWN"')
 PUBSUB_MODE=$(echo "$HEALTH_JSON" | jq -r '.cloudServices.pubsub.mode // "UNKNOWN"')
 
 echo "  Service Status:    $SERVICE_STATUS"
-echo "  Database Driver:   $DB_DRIVER (status: $DB_STATUS)"
+echo "  Database Driver:   $DB_DRIVER (status: $DB_STATUS, demoMode: $DEMO_MODE)"
 echo "  Storage Mode:      $STORAGE_MODE"
 echo "  Pub/Sub Mode:      $PUBSUB_MODE"
 
 if [ "$SERVICE_STATUS" != "UP" ] || [ "$DB_STATUS" != "healthy" ]; then
   echo "❌ FAILED: Service or database reported unhealthy status."
   exit 1
+fi
+
+if [ "$REQUIRE_POSTGRES" = "true" ]; then
+  echo "  Verifying persistent PostgreSQL invariants on target..."
+  if [ "$DB_DRIVER" != "postgresql" ]; then
+    echo "❌ FAILED: Target database driver is '$DB_DRIVER', expected 'postgresql'."
+    exit 1
+  fi
+  if [ "$DEMO_MODE" = "true" ]; then
+    echo "❌ FAILED: demoMode is true. Persistent production requires demoMode=false."
+    exit 1
+  fi
+  echo "  ✓ Confirmed PostgreSQL driver active with demoMode=false."
 fi
 echo "✓ Health diagnostics check passed."
 
@@ -98,10 +116,15 @@ OCCUPIED_SLOTS=$(echo "$SLOTS_JSON" | jq -r '.stats.totalOccupied // 0')
 echo "  Total Bays: 2W=$TWO_W_TOTAL | 4W=$FOUR_W_TOTAL | Overall Total=$TOTAL_SLOTS (Occupied: $OCCUPIED_SLOTS)"
 
 if [ "$TOTAL_SLOTS" -ne 28 ]; then
-  echo "⚠️ Warning: Expected 28 configured bays (12 2W + 16 4W), got $TOTAL_SLOTS."
-else
-  echo "✓ Parking bay inventory verified (28/28 bays accounted for)."
+  echo "❌ FAILED: Expected exactly 28 configured bays (12 2W + 16 4W), got $TOTAL_SLOTS."
+  exit 1
 fi
+
+if [ "$TWO_W_TOTAL" -ne 12 ] || [ "$FOUR_W_TOTAL" -ne 16 ]; then
+  echo "❌ FAILED: Bay category count mismatch (expected 12 2W + 16 4W, got $TWO_W_TOTAL 2W + $FOUR_W_TOTAL 4W)."
+  exit 1
+fi
+echo "✓ Parking bay inventory verified (12 2W + 16 4W = 28 bays, $OCCUPIED_SLOTS occupied)."
 
 # ------------------------------------------------------------------------------
 # STEP 3: Gateway Configuration Verification (Read-Only)
@@ -112,6 +135,17 @@ PAYMENT_PROV=$(echo "$GW_JSON" | jq -r '.settings.payment.provider // "unknown"'
 SMS_PROV=$(echo "$GW_JSON" | jq -r '.settings.sms.provider // "unknown"')
 echo "  Gateways active: Payment=$PAYMENT_PROV | SMS=$SMS_PROV"
 echo "✓ Gateway configuration verified."
+
+# ------------------------------------------------------------------------------
+# STEP 4: Evidence Service Route Check (Read-Only)
+# ------------------------------------------------------------------------------
+echo "--> [4] Checking /api/evidence/view route availability (read-only)..."
+EV_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${SERVICE_URL}/api/evidence/view" || true)
+if [ "$EV_CODE" = "400" ] || [ "$EV_CODE" = "200" ]; then
+  echo "✓ Evidence viewing endpoint is operational (HTTP $EV_CODE)."
+else
+  echo "⚠️ Evidence route returned unexpected HTTP status: $EV_CODE."
+fi
 
 if [ "$MODE" = "readonly" ]; then
   echo "================================================================="

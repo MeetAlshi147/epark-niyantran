@@ -172,3 +172,93 @@ test('Database SSL & Engine Adaptation: Unix sockets disable SSL while TCP in pr
   assert.strictEqual(pgClean.includes('FOR UPDATE'), true, 'PostgreSQL query preserves FOR UPDATE');
   assert.strictEqual(pgClean.includes('$1'), true, 'PostgreSQL query converts ? to $1');
 });
+
+const { verifyPostgreSqlSchema, REQUIRED_PG_SCHEMA } = require('../database');
+
+function createMockPgPool(overrides = {}) {
+  return {
+    async query(sql, params) {
+      if (sql.includes('information_schema.tables')) {
+        const tables = overrides.tables || REQUIRED_PG_SCHEMA.tables;
+        return { rows: tables.map(t => ({ table_name: t })) };
+      }
+      if (sql.includes('information_schema.columns')) {
+        const rows = [];
+        for (const [table, cols] of Object.entries(REQUIRED_PG_SCHEMA.criticalColumns)) {
+          for (const [col, expType] of Object.entries(cols)) {
+            const actualType = (overrides.typeOverrides && overrides.typeOverrides[`${table}.${col}`]) || expType;
+            if (overrides.omittedColumns && overrides.omittedColumns.includes(`${table}.${col}`)) {
+              continue;
+            }
+            rows.push({ table_name: table, column_name: col, data_type: actualType });
+          }
+        }
+        return { rows };
+      }
+      if (sql.includes('tc.constraint_type = \'FOREIGN KEY\'')) {
+        const fks = overrides.foreignKeys || REQUIRED_PG_SCHEMA.foreignKeys;
+        return {
+          rows: fks.map(f => ({
+            table_name: f.table,
+            column_name: f.column,
+            foreign_table_name: f.foreignTable,
+            foreign_column_name: f.foreignColumn
+          }))
+        };
+      }
+      if (sql.includes('pg_catalog.pg_indexes')) {
+        const indexes = overrides.indexes || REQUIRED_PG_SCHEMA.indexes;
+        return { rows: indexes.map(idx => ({ indexname: idx })) };
+      }
+      return { rows: [] };
+    }
+  };
+}
+
+test('PostgreSQL Schema Validation: passes with 100% compliant schema', async () => {
+  const pool = createMockPgPool();
+  await assert.doesNotReject(async () => {
+    await verifyPostgreSqlSchema(pool);
+  });
+});
+
+test('PostgreSQL Schema Validation: fails closed on missing table', async () => {
+  const pool = createMockPgPool({ tables: REQUIRED_PG_SCHEMA.tables.filter(t => t !== 'sessions') });
+  await assert.rejects(async () => {
+    await verifyPostgreSqlSchema(pool);
+  }, /Missing required tables: sessions/);
+});
+
+test('PostgreSQL Schema Validation: fails closed on missing critical column', async () => {
+  const pool = createMockPgPool({ omittedColumns: ['slots.is_occupied'] });
+  await assert.rejects(async () => {
+    await verifyPostgreSqlSchema(pool);
+  }, /Missing column: slots\.is_occupied/);
+});
+
+test('PostgreSQL Schema Validation: fails closed on column data type mismatch', async () => {
+  const pool = createMockPgPool({
+    typeOverrides: { 'vehicles.is_banned': 'character varying' }
+  });
+  await assert.rejects(async () => {
+    await verifyPostgreSqlSchema(pool);
+  }, /Type mismatch on vehicles\.is_banned: expected integer, found character varying/);
+});
+
+test('PostgreSQL Schema Validation: fails closed on missing foreign key', async () => {
+  const pool = createMockPgPool({
+    foreignKeys: REQUIRED_PG_SCHEMA.foreignKeys.filter(f => f.table !== 'evidence')
+  });
+  await assert.rejects(async () => {
+    await verifyPostgreSqlSchema(pool);
+  }, /Missing critical foreign-key constraints/);
+});
+
+test('PostgreSQL Schema Validation: fails closed on missing index', async () => {
+  const pool = createMockPgPool({
+    indexes: REQUIRED_PG_SCHEMA.indexes.filter(idx => idx !== 'idx_slots_occupied')
+  });
+  await assert.rejects(async () => {
+    await verifyPostgreSqlSchema(pool);
+  }, /Missing required operational indexes: idx_slots_occupied/);
+});

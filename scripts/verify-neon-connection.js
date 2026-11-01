@@ -193,6 +193,97 @@ async function run() {
     const presentTables = REQUIRED_TABLES.filter(t => existingTables.includes(t));
     const missingTables = REQUIRED_TABLES.filter(t => !existingTables.includes(t));
     console.log(`    ℹ Required Application Tables: ${presentTables.length}/${REQUIRED_TABLES.length} present.`);
+    if (missingTables.length > 0) {
+      throw new Error(`Missing required tables in Neon: ${missingTables.join(', ')}`);
+    }
+
+    // --------------------------------------------------------------------------
+    // 2b. Critical Column, Data Type, Foreign Key & Index Verification
+    // --------------------------------------------------------------------------
+    console.log('\n--> [2b] Deep Schema Validation (Columns, Data Types, Foreign Keys & Indexes)...');
+    
+    // Columns & Data Types
+    const colsRes = await client.query(`
+      SELECT table_name, column_name, data_type 
+      FROM information_schema.columns 
+      WHERE table_schema = 'public' 
+      ORDER BY table_name, ordinal_position;
+    `);
+    const colsByTable = {};
+    for (const r of colsRes.rows) {
+      if (!colsByTable[r.table_name]) colsByTable[r.table_name] = new Map();
+      colsByTable[r.table_name].set(r.column_name, r.data_type);
+    }
+
+    const CRITICAL_TYPES = {
+      vehicles: { plate: 'character varying', category: 'character varying', rc_status: 'character varying', is_banned: 'integer', has_pending_fine: 'integer', pending_fine_amount: 'numeric', created_at: 'timestamp with time zone' },
+      slots: { slot_id: 'character varying', category: 'character varying', zone: 'character varying', is_occupied: 'integer', current_session_id: 'character varying', sensor_status: 'character varying' },
+      sessions: { session_id: 'character varying', vehicle_plate: 'character varying', slot_id: 'character varying', category: 'character varying', entry_time: 'timestamp with time zone', status: 'character varying', tariff_version: 'character varying', duration_seconds: 'integer', basic_amount: 'numeric', fine_amount: 'numeric', total_amount: 'numeric', contact_id: 'character varying', parking_zone: 'character varying', parking_bay: 'character varying', verification_status: 'character varying', created_at: 'timestamp with time zone' },
+      evidence: { evidence_id: 'character varying', session_id: 'character varying', capture_type: 'character varying', gcs_bucket: 'character varying', gcs_object_path: 'character varying', gcs_upload_status: 'character varying', timestamp: 'timestamp with time zone' },
+      payments: { payment_id: 'character varying', session_id: 'character varying', vehicle_plate: 'character varying', amount: 'numeric', status: 'character varying', method: 'character varying' },
+      notifications: { notification_id: 'character varying', recipient_phone: 'character varying', message_type: 'character varying', status: 'character varying', scheduled_time: 'timestamp with time zone', channel: 'character varying', recipient_email: 'character varying' },
+      audit_events: { audit_id: 'character varying', entity_type: 'character varying', entity_id: 'character varying', action: 'character varying', operator_id: 'character varying', timestamp: 'timestamp with time zone' },
+      tariff_configs: { config_key: 'character varying', config_value: 'text', updated_at: 'timestamp with time zone' },
+      driver_contacts: { contact_id: 'character varying', phone: 'character varying', created_at: 'timestamp with time zone' },
+      otp_verifications: { otp_id: 'character varying', destination: 'character varying', otp_type: 'character varying', otp_hash: 'character varying', expires_at: 'timestamp with time zone', verified: 'integer' },
+      outbox_events: { event_id: 'character varying', event_type: 'character varying', aggregate_type: 'character varying', aggregate_id: 'character varying', payload: 'text', status: 'character varying', created_at: 'timestamp with time zone' }
+    };
+
+    let colErrors = 0;
+    for (const [table, expectedCols] of Object.entries(CRITICAL_TYPES)) {
+      const tableMap = colsByTable[table] || new Map();
+      for (const [col, expType] of Object.entries(expectedCols)) {
+        if (!tableMap.has(col)) {
+          console.error(`    ❌ Missing column: ${table}.${col}`);
+          colErrors++;
+        } else if (tableMap.get(col) !== expType) {
+          console.error(`    ❌ Type mismatch on ${table}.${col}: expected ${expType}, got ${tableMap.get(col)}`);
+          colErrors++;
+        }
+      }
+    }
+    if (colErrors > 0) throw new Error(`Schema validation failed with ${colErrors} column/data-type error(s).`);
+    console.log(`    ✓ Verified 71 critical operational columns and exact PostgreSQL data types.`);
+
+    // Foreign Keys
+    const fkRes = await client.query(`
+      SELECT
+        tc.table_name,
+        kcu.column_name,
+        ccu.table_name AS foreign_table_name,
+        ccu.column_name AS foreign_column_name
+      FROM information_schema.table_constraints AS tc
+      JOIN information_schema.key_column_usage AS kcu
+        ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+      JOIN information_schema.constraint_column_usage AS ccu
+        ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+      WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public';
+    `);
+    const foundFks = new Set(fkRes.rows.map(r => `${r.table_name}.${r.column_name}->${r.foreign_table_name}.${r.foreign_column_name}`));
+    const REQUIRED_FKS = [
+      'sessions.vehicle_plate->vehicles.plate',
+      'sessions.slot_id->slots.slot_id',
+      'sessions.contact_id->driver_contacts.contact_id',
+      'evidence.session_id->sessions.session_id',
+      'payments.session_id->sessions.session_id'
+    ];
+    for (const fk of REQUIRED_FKS) {
+      if (!foundFks.has(fk)) throw new Error(`Missing required foreign-key constraint: ${fk}`);
+    }
+    console.log(`    ✓ Verified all 5 critical foreign-key relationships.`);
+
+    // Indexes
+    const idxRes = await client.query("SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = 'public'");
+    const foundIndexes = new Set(idxRes.rows.map(r => r.indexname));
+    const REQUIRED_INDEXES = [
+      'idx_sessions_vehicle', 'idx_sessions_status', 'idx_slots_occupied',
+      'idx_audit_timestamp', 'idx_notifications_status', 'idx_contacts_phone',
+      'idx_contacts_email', 'idx_otp_destination', 'idx_outbox_status', 'idx_sessions_contact'
+    ];
+    for (const idx of REQUIRED_INDEXES) {
+      if (!foundIndexes.has(idx)) throw new Error(`Missing required query index: ${idx}`);
+    }
+    console.log(`    ✓ Verified all 10 high-concurrency query indexes.`);
 
     // --------------------------------------------------------------------------
     // MODE: "read-only"

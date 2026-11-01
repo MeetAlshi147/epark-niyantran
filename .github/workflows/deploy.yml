@@ -149,39 +149,69 @@ jobs:
           SERVICE="${{ vars.CLOUD_RUN_SERVICE_NAME || 'epark-niyantran' }}"
           BASE_URL="${{ steps.deploy.outputs.url }}"
 
-          echo "Resolving target probe URL for revision: $REVISION_ID..."
+          if [ -z "$REVISION_ID" ]; then
+            echo "❌ FATAL: Deploy step did not return a valid revision ID." >&2
+            exit 1
+          fi
 
-          # 1. Query direct revision URL from Cloud Run metadata
-          REV_DIRECT_URL=$(gcloud run revisions describe "$REVISION_ID" \
+          echo "Resolving verified probe URL for revision: $REVISION_ID..."
+
+          # 1. Query the tagged canary revision and URL from service traffic configuration
+          CANARY_TAG_REVISION=$(gcloud run services describe "$SERVICE" \
             --region="$REGION" \
-            --format="value(status.url)" 2>/dev/null || echo "")
+            --format="value(status.traffic.filter(tag=canary).revisionName)" 2>/dev/null || true)
 
-          # 2. Query tagged canary URL from service metadata
           CANARY_TAG_URL=$(gcloud run services describe "$SERVICE" \
             --region="$REGION" \
-            --format="value(status.traffic.filter(tag=canary).url)" 2>/dev/null || echo "")
+            --format="value(status.traffic.filter(tag=canary).url)" 2>/dev/null || true)
 
-          # 3. Deterministic fallback for Cloud Run tagged URLs
-          DERIVED_CANARY_URL="https://canary---${BASE_URL#https://}"
-
-          TARGET_URL="${REV_DIRECT_URL:-${CANARY_TAG_URL:-$DERIVED_CANARY_URL}}"
+          # 2. Query direct revision URL from revision status
+          REV_DIRECT_URL=$(gcloud run revisions describe "$REVISION_ID" \
+            --region="$REGION" \
+            --format="value(status.url)" 2>/dev/null || true)
 
           echo "=========================================================="
-          echo "Target Revision ID:  $REVISION_ID"
-          echo "Direct Revision URL: ${REV_DIRECT_URL:-None}"
-          echo "Canary Tag URL:      ${CANARY_TAG_URL:-None}"
-          echo "Selected Probe URL:  $TARGET_URL"
-          echo "Serving Base URL:    $BASE_URL"
+          echo "Expected Revision ID:     $REVISION_ID"
+          echo "Canary Tagged Revision:   ${CANARY_TAG_REVISION:-None}"
+          echo "Canary Tagged URL:        ${CANARY_TAG_URL:-None}"
+          echo "Direct Revision URL:      ${REV_DIRECT_URL:-None}"
+          echo "Live Serving Base URL:    $BASE_URL"
           echo "=========================================================="
 
+          TARGET_URL=""
+
+          # Strictly verify that the URL belongs to the newly deployed revision
+          if [ -n "$CANARY_TAG_URL" ] && [ "$CANARY_TAG_REVISION" = "$REVISION_ID" ]; then
+            TARGET_URL="$CANARY_TAG_URL"
+            echo "✓ Verified: Canary tag URL belongs to new revision: $REVISION_ID"
+          elif [ -n "$REV_DIRECT_URL" ]; then
+            TARGET_URL="$REV_DIRECT_URL"
+            echo "✓ Verified: Direct revision URL belongs to new revision: $REVISION_ID"
+          fi
+
+          # Fail closed: never fall back to guessed, derived, or unverified URLs
+          if [ -z "$TARGET_URL" ]; then
+            echo "❌ FATAL: Could not resolve or cryptographically verify a direct URL for new revision $REVISION_ID." >&2
+            echo "   Guessed URLs, derived URLs, and fallback to production service URL are strictly forbidden." >&2
+            exit 1
+          fi
+
+          # Guard against accidental probe to live base URL on zero-traffic canary deployment
+          if [ "$TARGET_URL" = "$BASE_URL" ] && [ "${{ github.event.inputs.traffic_percent }}" = "0" ]; then
+            echo "❌ FATAL: Resolved target URL ($TARGET_URL) matches live production base URL during a zero-traffic canary deployment!" >&2
+            echo "   Probing the live service would fail to test the new revision and violate isolation guarantees." >&2
+            exit 1
+          fi
+
+          echo "✓ Verified probe target: $TARGET_URL"
           echo "target_url=$TARGET_URL" >> $GITHUB_OUTPUT
 
       - name: Execute Post-Deployment Read-Only Health Verification on Canary Revision
         run: |
           chmod +x scripts/*.sh
           TARGET_URL="${{ steps.resolve_target.outputs.target_url }}"
-          echo "Executing read-only health probe against CANARY revision: $TARGET_URL"
-          bash scripts/verify-cloud-integration.sh "$TARGET_URL" --readonly
+          echo "Executing read-only health probe against verified CANARY revision: $TARGET_URL"
+          bash scripts/verify-cloud-integration.sh "$TARGET_URL" --readonly --require-postgres
 
       - name: Route Production Traffic (if 100% cutover requested)
         if: github.event.inputs.traffic_percent == '100'

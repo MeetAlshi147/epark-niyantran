@@ -369,6 +369,7 @@ let initError = null;
 
 /**
  * Strict schema requirements for PostgreSQL production validation (fail-closed)
+ * Validates tables, critical columns, data types, foreign keys, and indexes.
  */
 const REQUIRED_PG_SCHEMA = {
   tables: [
@@ -377,17 +378,102 @@ const REQUIRED_PG_SCHEMA = {
     'driver_contacts', 'otp_verifications', 'outbox_events'
   ],
   criticalColumns: {
-    vehicles: ['plate', 'category', 'rc_status', 'is_banned', 'created_at'],
-    slots: ['slot_id', 'category', 'zone', 'is_occupied', 'current_session_id', 'sensor_status'],
-    sessions: ['session_id', 'vehicle_plate', 'slot_id', 'category', 'entry_time', 'status', 'tariff_version', 'total_amount'],
-    evidence: ['evidence_id', 'session_id', 'capture_type', 'gcs_bucket', 'gcs_object_path', 'timestamp'],
-    payments: ['payment_id', 'session_id', 'vehicle_plate', 'amount', 'status', 'method'],
-    notifications: ['notification_id', 'recipient_phone', 'message_type', 'status', 'scheduled_time'],
-    audit_events: ['audit_id', 'entity_type', 'entity_id', 'action', 'operator_id', 'timestamp'],
-    tariff_configs: ['config_key', 'config_value', 'updated_at'],
-    driver_contacts: ['contact_id', 'phone', 'created_at'],
-    otp_verifications: ['otp_id', 'destination', 'otp_type', 'otp_hash', 'expires_at'],
-    outbox_events: ['event_id', 'event_type', 'aggregate_type', 'aggregate_id', 'payload', 'status', 'created_at']
+    vehicles: {
+      plate: 'character varying',
+      category: 'character varying',
+      rc_status: 'character varying',
+      is_banned: 'integer',
+      has_pending_fine: 'integer',
+      pending_fine_amount: 'numeric',
+      created_at: 'timestamp with time zone'
+    },
+    slots: {
+      slot_id: 'character varying',
+      category: 'character varying',
+      zone: 'character varying',
+      is_occupied: 'integer',
+      current_session_id: 'character varying',
+      sensor_status: 'character varying'
+    },
+    sessions: {
+      session_id: 'character varying',
+      vehicle_plate: 'character varying',
+      slot_id: 'character varying',
+      category: 'character varying',
+      entry_time: 'timestamp with time zone',
+      status: 'character varying',
+      tariff_version: 'character varying',
+      duration_seconds: 'integer',
+      basic_amount: 'numeric',
+      fine_amount: 'numeric',
+      total_amount: 'numeric',
+      contact_id: 'character varying',
+      parking_zone: 'character varying',
+      parking_bay: 'character varying',
+      verification_status: 'character varying',
+      created_at: 'timestamp with time zone'
+    },
+    evidence: {
+      evidence_id: 'character varying',
+      session_id: 'character varying',
+      capture_type: 'character varying',
+      gcs_bucket: 'character varying',
+      gcs_object_path: 'character varying',
+      gcs_upload_status: 'character varying',
+      timestamp: 'timestamp with time zone'
+    },
+    payments: {
+      payment_id: 'character varying',
+      session_id: 'character varying',
+      vehicle_plate: 'character varying',
+      amount: 'numeric',
+      status: 'character varying',
+      method: 'character varying'
+    },
+    notifications: {
+      notification_id: 'character varying',
+      recipient_phone: 'character varying',
+      message_type: 'character varying',
+      status: 'character varying',
+      scheduled_time: 'timestamp with time zone',
+      channel: 'character varying',
+      recipient_email: 'character varying'
+    },
+    audit_events: {
+      audit_id: 'character varying',
+      entity_type: 'character varying',
+      entity_id: 'character varying',
+      action: 'character varying',
+      operator_id: 'character varying',
+      timestamp: 'timestamp with time zone'
+    },
+    tariff_configs: {
+      config_key: 'character varying',
+      config_value: 'text',
+      updated_at: 'timestamp with time zone'
+    },
+    driver_contacts: {
+      contact_id: 'character varying',
+      phone: 'character varying',
+      created_at: 'timestamp with time zone'
+    },
+    otp_verifications: {
+      otp_id: 'character varying',
+      destination: 'character varying',
+      otp_type: 'character varying',
+      otp_hash: 'character varying',
+      expires_at: 'timestamp with time zone',
+      verified: 'integer'
+    },
+    outbox_events: {
+      event_id: 'character varying',
+      event_type: 'character varying',
+      aggregate_type: 'character varying',
+      aggregate_id: 'character varying',
+      payload: 'text',
+      status: 'character varying',
+      created_at: 'timestamp with time zone'
+    }
   },
   foreignKeys: [
     { table: 'sessions', column: 'vehicle_plate', foreignTable: 'vehicles', foreignColumn: 'plate' },
@@ -395,6 +481,18 @@ const REQUIRED_PG_SCHEMA = {
     { table: 'sessions', column: 'contact_id', foreignTable: 'driver_contacts', foreignColumn: 'contact_id' },
     { table: 'evidence', column: 'session_id', foreignTable: 'sessions', foreignColumn: 'session_id' },
     { table: 'payments', column: 'session_id', foreignTable: 'sessions', foreignColumn: 'session_id' }
+  ],
+  indexes: [
+    'idx_sessions_vehicle',
+    'idx_sessions_status',
+    'idx_slots_occupied',
+    'idx_audit_timestamp',
+    'idx_notifications_status',
+    'idx_contacts_phone',
+    'idx_contacts_email',
+    'idx_otp_destination',
+    'idx_outbox_status',
+    'idx_sessions_contact'
   ]
 };
 
@@ -410,33 +508,38 @@ async function verifyPostgreSqlSchema(pool) {
     throw new Error(`[Schema Validation Failed] Missing required tables: ${missingTables.join(', ')}`);
   }
 
-  // 2. Verify critical columns exist across all tables
+  // 2. Verify critical columns and expected PostgreSQL data types
   const colsRes = await pool.query(
-    "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY($1)",
+    "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY($1)",
     [REQUIRED_PG_SCHEMA.tables]
   );
   const existingColsByTable = {};
   for (const row of colsRes.rows) {
     if (!existingColsByTable[row.table_name]) {
-      existingColsByTable[row.table_name] = new Set();
+      existingColsByTable[row.table_name] = new Map();
     }
-    existingColsByTable[row.table_name].add(row.column_name);
+    existingColsByTable[row.table_name].set(row.column_name, row.data_type);
   }
 
-  const missingColumns = [];
-  for (const [table, cols] of Object.entries(REQUIRED_PG_SCHEMA.criticalColumns)) {
-    const tableCols = existingColsByTable[table] || new Set();
-    for (const col of cols) {
+  const columnErrors = [];
+  for (const [table, expectedCols] of Object.entries(REQUIRED_PG_SCHEMA.criticalColumns)) {
+    const tableCols = existingColsByTable[table] || new Map();
+    for (const [col, expectedType] of Object.entries(expectedCols)) {
       if (!tableCols.has(col)) {
-        missingColumns.push(`${table}.${col}`);
+        columnErrors.push(`Missing column: ${table}.${col} (expected ${expectedType})`);
+      } else {
+        const actualType = tableCols.get(col);
+        if (actualType !== expectedType) {
+          columnErrors.push(`Type mismatch on ${table}.${col}: expected ${expectedType}, found ${actualType}`);
+        }
       }
     }
   }
-  if (missingColumns.length > 0) {
-    throw new Error(`[Schema Validation Failed] Missing critical columns: ${missingColumns.join(', ')}`);
+  if (columnErrors.length > 0) {
+    throw new Error(`[Schema Validation Failed] Critical column discrepancies:\n - ${columnErrors.join('\n - ')}`);
   }
 
-  // 3. Verify critical foreign-key constraints exist
+  // 3. Verify critical foreign-key relationships
   const fkRes = await pool.query(`
     SELECT
       tc.table_name,
@@ -469,7 +572,17 @@ async function verifyPostgreSqlSchema(pool) {
     throw new Error(`[Schema Validation Failed] Missing critical foreign-key constraints: ${missingFks.join(', ')}`);
   }
 
-  logger.info(`[PostgreSQL Schema Verified] All ${REQUIRED_PG_SCHEMA.tables.length} tables, critical columns, and foreign-key constraints verified in schema public.`);
+  // 4. Verify required query performance indexes
+  const idxRes = await pool.query(
+    "SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = 'public'"
+  );
+  const existingIndexes = new Set(idxRes.rows.map(r => r.indexname));
+  const missingIndexes = REQUIRED_PG_SCHEMA.indexes.filter(idx => !existingIndexes.has(idx));
+  if (missingIndexes.length > 0) {
+    throw new Error(`[Schema Validation Failed] Missing required operational indexes: ${missingIndexes.join(', ')}`);
+  }
+
+  logger.info(`[PostgreSQL Schema Verified] All ${REQUIRED_PG_SCHEMA.tables.length} tables, ${Object.values(REQUIRED_PG_SCHEMA.criticalColumns).reduce((acc, c) => acc + Object.keys(c).length, 0)} critical columns/types, ${REQUIRED_PG_SCHEMA.foreignKeys.length} foreign keys, and ${REQUIRED_PG_SCHEMA.indexes.length} operational indexes verified in public schema.`);
 }
 
 /**
@@ -809,6 +922,8 @@ module.exports = {
   initPromise,
   recordAudit,
   initializeDatabase,
+  verifyPostgreSqlSchema,
+  REQUIRED_PG_SCHEMA,
   convertPlaceholders,
   cleanSqlForEngine,
   resolvePostgresSslConfig
