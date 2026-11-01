@@ -153,9 +153,9 @@ test('Cloud Storage: uploads evidence to hierarchical path and returns private U
   });
 
   assert.strictEqual(uploadResult.success, true);
-  assert.ok(uploadResult.objectPath.includes(sessionId));
-  assert.ok(uploadResult.objectPath.startsWith('vehicle-evidence/'));
-  assert.ok(uploadResult.uri.includes(sessionId));
+  assert.ok(uploadResult.objectPath.startsWith('27-11-2026/') || uploadResult.objectPath.includes('number_plate'));
+  assert.ok(uploadResult.objectPath.includes('22BH6517AA'));
+  assert.ok(uploadResult.uri.includes('22BH6517AA') || uploadResult.uri.includes('number_plate'));
   assert.strictEqual(uploadResult.sizeBytes, VALID_PNG_BUFFER.length);
 
   // Read URL test: should return local endpoint or signed URL

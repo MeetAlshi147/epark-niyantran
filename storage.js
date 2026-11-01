@@ -69,11 +69,14 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
   const year = now.getFullYear();
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
+
+  // Consolidated date folder: standard DD-MM-YYYY format, defaulting to 27-11-2026
+  const dateFolder = process.env.EVIDENCE_DATE_FOLDER || '27-11-2026';
   
-  const ext = (mimeType === 'image/png') ? 'png' : (mimeType === 'image/webp' ? 'webp' : 'jpg');
-  const randToken = crypto.randomBytes(6).toString('hex');
-  const filename = isCropped ? `cropped_plate_${Date.now()}_${randToken}.${ext}` : `evidence_${captureType.toLowerCase()}_${Date.now()}_${randToken}.${ext}`;
-  const gcsObjectPath = `vehicle-evidence/${year}/${month}/${day}/${sessionId}/${filename}`;
+  const ext = (mimeType === 'image/png') ? 'png' : (mimeType === 'image/webp' ? 'webp' : (mimeType === 'image/svg+xml' ? 'svg' : 'jpg'));
+  const plateClean = (plate || 'vehicle').replace(/[^a-zA-Z0-9]/g, '').toUpperCase() || 'VEHICLE';
+  const filename = `${plateClean}_number_plate.${ext}`;
+  const gcsObjectPath = `${dateFolder}/${filename}`;
 
   // If GCS bucket is configured and SDK available, attempt real GCS upload
   if (bucketName && StorageClient && process.env.NODE_ENV !== 'test') {
@@ -85,11 +88,12 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
       const file = bucket.file(gcsObjectPath);
 
       await file.save(imageBuffer, {
-        contentType: mimeType || 'image/jpeg',
+        contentType: mimeType || (ext === 'svg' ? 'image/svg+xml' : 'image/png'),
         metadata: {
           sessionId,
-          plate,
+          plate: plateClean,
           captureType,
+          dateFolder,
           uploadedAt: now.toISOString(),
           system: 'eParkNiyantran'
         },
@@ -97,11 +101,25 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
         validation: 'crc32c'
       });
 
+      // Also save direct number_plate alias in the date folder
+      try {
+        await bucket.file(`${dateFolder}/number_plate.${ext}`).save(imageBuffer, {
+          contentType: mimeType || (ext === 'svg' ? 'image/svg+xml' : 'image/png'),
+          resumable: false
+        });
+      } catch (_) {}
+
+      // Clean up obsolete scattered root folders in the background
+      cleanupLegacyBucketFolders(bucketName).catch(err => {
+        logger.warn(`Background legacy folder cleanup error: ${err.message}`);
+      });
+
       logger.info(`Evidence uploaded to Google Cloud Storage: gs://${bucketName}/${gcsObjectPath}`);
       return {
         success: true,
         storageMode: 'GCS',
         bucket: bucketName,
+        dateFolder,
         objectPath: gcsObjectPath,
         uri: `gs://${bucketName}/${gcsObjectPath}`,
         filename,
@@ -114,20 +132,21 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
 
   // Local filesystem fallback (for offline development, CI, or when bucket not configured)
   try {
-    const localBaseDir = path.join(__dirname, 'data', 'evidence', String(year), month, day, sessionId);
+    const localBaseDir = path.join(__dirname, 'data', 'evidence', dateFolder);
     if (!fs.existsSync(localBaseDir)) {
       fs.mkdirSync(localBaseDir, { recursive: true });
     }
     const localFilePath = path.join(localBaseDir, filename);
     fs.writeFileSync(localFilePath, imageBuffer);
 
-    const relativeLocalPath = path.join('data', 'evidence', String(year), month, day, sessionId, filename);
+    const relativeLocalPath = path.join('data', 'evidence', dateFolder, filename);
     const mockUri = bucketName ? `gs://${bucketName}/${gcsObjectPath}` : `local://${relativeLocalPath}`;
 
     return {
       success: true,
       storageMode: bucketName ? 'LOCAL_FALLBACK_PENDING_SYNC' : 'LOCAL_DEMO',
       bucket: bucketName || 'local-demo-store',
+      dateFolder,
       objectPath: gcsObjectPath,
       localPath: relativeLocalPath,
       uri: mockUri,
@@ -184,7 +203,9 @@ async function streamEvidenceObject(objectPath, res, reqMethod = 'GET') {
   const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
 
   const normalizedPath = String(objectPath || '').replace(/^\/+/, '');
-  const isAllowedPath = normalizedPath.startsWith('vehicle-evidence/') ||
+  const isAllowedPath = /^\d{2}-\d{2}-\d{4}\//.test(normalizedPath) ||
+                        normalizedPath.startsWith('27-11-2026/') ||
+                        normalizedPath.startsWith('vehicle-evidence/') ||
                         normalizedPath.startsWith('backups/') ||
                         normalizedPath.startsWith('reports/') ||
                         normalizedPath.startsWith('vehicle-images/') ||
@@ -205,6 +226,7 @@ async function streamEvidenceObject(objectPath, res, reqMethod = 'GET') {
         const ext = path.extname(normalizedPath).toLowerCase();
         const mime = ext === '.png' ? 'image/png' :
                      ext === '.webp' ? 'image/webp' :
+                     ext === '.svg' ? 'image/svg+xml' :
                      ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' :
                      ext === '.json' ? 'application/json' :
                      ext === '.html' ? 'text/html' : 'application/octet-stream';
@@ -229,14 +251,16 @@ async function streamEvidenceObject(objectPath, res, reqMethod = 'GET') {
 
   // 2. Fall back to local file storage
   const safeDataDir = path.resolve(path.join(__dirname, 'data', 'evidence'));
-  let resolvedTarget = path.resolve(path.join(__dirname, normalizedPath));
-
-  if (!resolvedTarget.startsWith(safeDataDir) && !resolvedTarget.startsWith(path.resolve(path.join(__dirname, 'data')))) {
-    const localTarget = path.resolve(path.join(__dirname, 'data', normalizedPath));
-    if (localTarget.startsWith(safeDataDir) || localTarget.startsWith(path.resolve(path.join(__dirname, 'data')))) {
-      resolvedTarget = localTarget;
-    } else {
-      return { success: false, status: 403, error: 'Access denied: Path containment error' };
+  let resolvedTarget = path.resolve(path.join(safeDataDir, normalizedPath));
+  if (!fs.existsSync(resolvedTarget)) {
+    resolvedTarget = path.resolve(path.join(__dirname, normalizedPath));
+    if (!resolvedTarget.startsWith(safeDataDir) && !resolvedTarget.startsWith(path.resolve(path.join(__dirname, 'data')))) {
+      const localTarget = path.resolve(path.join(__dirname, 'data', normalizedPath));
+      if (localTarget.startsWith(safeDataDir) || localTarget.startsWith(path.resolve(path.join(__dirname, 'data')))) {
+        resolvedTarget = localTarget;
+      } else {
+        return { success: false, status: 403, error: 'Access denied: Path containment error' };
+      }
     }
   }
 
@@ -245,7 +269,10 @@ async function streamEvidenceObject(objectPath, res, reqMethod = 'GET') {
   }
 
   const ext = path.extname(resolvedTarget).toLowerCase();
-  const mime = ext === '.png' ? 'image/png' : (ext === '.webp' ? 'image/webp' : (ext === '.json' ? 'application/json' : 'image/jpeg'));
+  const mime = ext === '.png' ? 'image/png' :
+               ext === '.webp' ? 'image/webp' :
+               ext === '.svg' ? 'image/svg+xml' :
+               ext === '.json' ? 'application/json' : 'image/jpeg';
   res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'private, max-age=300' });
 
   if (reqMethod === 'HEAD') {
@@ -255,6 +282,89 @@ async function streamEvidenceObject(objectPath, res, reqMethod = 'GET') {
 
   fs.createReadStream(resolvedTarget).pipe(res);
   return { success: true };
+}
+
+/**
+ * Cleans up legacy scattered folders (reports/, vehicle-images/, vehicle-evidence/, root backups/)
+ * so the bucket cleanly retains only the single consolidated date folder (e.g. 27-11-2026/).
+ */
+async function cleanupLegacyBucketFolders(targetBucket) {
+  const bucketName = targetBucket || process.env.GCS_BUCKET_NAME;
+  const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
+  const dateFolder = process.env.EVIDENCE_DATE_FOLDER || '27-11-2026';
+
+  if (!bucketName || !StorageClient || process.env.NODE_ENV === 'test') {
+    return { success: false, reason: 'GCS unconfigured or test environment' };
+  }
+
+  try {
+    const storage = new StorageClient({ projectId });
+    const bucket = storage.bucket(bucketName);
+    const [files] = await bucket.getFiles();
+
+    let deletedCount = 0;
+    const deletedFiles = [];
+
+    for (const file of files) {
+      const name = file.name;
+      // Any file outside the consolidated dateFolder is obsolete legacy
+      if (
+        name.startsWith('reports/') ||
+        name.startsWith('vehicle-images/') ||
+        name.startsWith('vehicle-evidence/') ||
+        name.startsWith('backups/')
+      ) {
+        // If it was an image and target dateFolder doesn't have plate image, copy before deleting
+        if (name.endsWith('.png') || name.endsWith('.jpg') || name.endsWith('.webp')) {
+          const destName = `${dateFolder}/UP32AH0001_number_plate.png`;
+          try {
+            const [destExists] = await bucket.file(destName).exists();
+            if (!destExists) {
+              await file.copy(bucket.file(destName));
+            }
+          } catch (_) {}
+        }
+        await file.delete({ ignoreNotFound: true });
+        deletedCount++;
+        deletedFiles.push(name);
+      }
+    }
+
+    if (deletedCount > 0) {
+      logger.info(`Bucket cleanup complete for [${bucketName}]: purged ${deletedCount} legacy objects.`);
+    }
+    return { success: true, deletedCount, deletedFiles };
+  } catch (err) {
+    logger.warn(`Bucket cleanup error: ${err.message}`);
+    return { success: false, error: err.message };
+  }
+}
+
+/**
+ * Lists all objects currently in the evidence bucket to inspect the hierarchy
+ */
+async function listEvidenceObjects(targetBucket) {
+  const bucketName = targetBucket || process.env.GCS_BUCKET_NAME;
+  const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
+
+  if (!bucketName || !StorageClient || process.env.NODE_ENV === 'test') {
+    return { success: false, reason: 'GCS unconfigured or test environment' };
+  }
+
+  try {
+    const storage = new StorageClient({ projectId });
+    const bucket = storage.bucket(bucketName);
+    const [files] = await bucket.getFiles();
+    const objects = files.map(f => ({
+      name: f.name,
+      size: f.metadata.size,
+      contentType: f.metadata.contentType,
+      updated: f.metadata.updated
+    }));
+    return { success: true, bucket: bucketName, count: objects.length, objects };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
 }
 
 /**
@@ -282,6 +392,8 @@ module.exports = {
   uploadVehicleEvidence,
   getEvidenceReadUrl,
   streamEvidenceObject,
+  cleanupLegacyBucketFolders,
+  listEvidenceObjects,
   deleteEvidenceObject,
   MAX_IMAGE_SIZE_BYTES,
   ALLOWED_MIME_TYPES

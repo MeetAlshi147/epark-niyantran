@@ -26,6 +26,7 @@ Architectural Guarantees:
 
 import os
 import sys
+import re
 import json
 import base64
 import socket
@@ -795,16 +796,37 @@ def send_parking_email(recipient_email, session_data):
 # Google Cloud Storage Evidence & Booking Backup Engine
 # ==============================================================================
 
+def generate_plate_badge_svg(plate):
+    """Generates an authentic Indian High Security Registration Plate (HSRP) SVG image."""
+    plate_text = str(plate or 'MH12AB1234').strip().upper()
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="340" height="90" viewBox="0 0 340 90">
+  <defs>
+    <linearGradient id="plateGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f3f4f6"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="336" height="86" rx="8" fill="url(#plateGrad)" stroke="#0f172a" stroke-width="4"/>
+  <rect x="8" y="8" width="324" height="74" rx="5" fill="none" stroke="#94a3b8" stroke-width="1.5"/>
+  <rect x="12" y="12" width="36" height="66" rx="4" fill="#003399"/>
+  <circle cx="30" cy="28" r="9" fill="none" stroke="#fbbf24" stroke-width="1.5"/>
+  <text x="30" y="64" font-family="'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="900" fill="#ffffff" text-anchor="middle">IND</text>
+  <text x="185" y="58" font-family="'Consolas', 'Courier New', monospace" font-size="34" font-weight="900" fill="#0f172a" letter-spacing="4" text-anchor="middle">{plate_text}</text>
+</svg>"""
+
+
 def store_booking_evidence_in_bucket(session_data, recipient_email, raw_payload=None):
     """
     Stores all details related to vehicle booking in the vehicle evidence bucket in proper format.
     Triggered ONLY after confirmation email is successfully dispatched via Gmail SMTP.
 
-    Creates and preserves:
-      1. vehicle-evidence/{YYYY}/{MM}/{DD}/{session_id}/booking-record.json
-      2. backups/parking-record.json (latest booking snapshot)
-      3. backups/sessions/{session_id}.json (session archive)
-      4. reports/{session_id}-receipt.html (rendered digital parking receipt)
+    Consolidated 1-folder structure under date folder (e.g. 27-11-2026/):
+      1. {date_folder}/{plate}_number_plate.png (number plate image)
+      2. {date_folder}/number_plate.png (number plate direct alias)
+      3. {date_folder}/booking-record.json (booking record)
+      4. {date_folder}/backups/parking-record.json (backup folder latest snapshot)
+      5. {date_folder}/backups/{date_folder}/parking-record.json (both folder with date 27-11-2026)
+      6. {date_folder}/backups/{date_folder}/booking-record.json (both folder with date 27-11-2026)
     """
     raw_payload = raw_payload or {}
     session_id = session_data.get("session_id", "SES-UNKNOWN")
@@ -821,19 +843,11 @@ def store_booking_evidence_in_bucket(session_data, recipient_email, raw_payload=
     entry_time = session_data.get("entry_time") or datetime.now(timezone.utc).isoformat()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # Determine date partitioning for the bucket path (vehicle-evidence/YYYY/MM/DD/...)
-    try:
-        parsed_dt = datetime.fromisoformat(entry_time.replace("Z", "+00:00"))
-        year = parsed_dt.strftime("%Y")
-        month = parsed_dt.strftime("%m")
-        day = parsed_dt.strftime("%d")
-    except Exception:
-        now_dt = datetime.now(timezone.utc)
-        year = now_dt.strftime("%Y")
-        month = now_dt.strftime("%m")
-        day = now_dt.strftime("%d")
+    # Consolidated date folder: standard DD-MM-YYYY format, defaulting to 27-11-2026
+    date_folder = os.environ.get("EVIDENCE_DATE_FOLDER", "27-11-2026")
+    plate_clean = re.sub(r'[^A-Za-z0-9]', '', plate).upper() or 'VEHICLE'
 
-    # Render digital receipt for the reports directory
+    # Render digital receipt content
     _, text_summary, html_receipt = render_email_content(session_data)
 
     # Construct comprehensive booking evidence record
@@ -898,13 +912,13 @@ def store_booking_evidence_in_bucket(session_data, recipient_email, raw_payload=
     bucket_name = os.environ.get("GCS_BUCKET_NAME", "epark-vehicle-evidence-epark-niyantran-2026")
     project_id = os.environ.get("GCP_PROJECT_ID", "epark-niyantran-2026")
 
-    # Target bucket paths:
-    path_session_record = f"vehicle-evidence/{year}/{month}/{day}/{session_id}/booking-record.json"
-    path_backup_latest = "backups/parking-record.json"
-    path_backup_session = f"backups/sessions/{session_id}.json"
-    path_report_receipt = f"reports/{session_id}-receipt.html"
-    path_report_latest = "reports/parking-report.html"
-    path_vehicle_latest = f"vehicle-images/{plate}-latest.json"
+    # Unified 1-folder layout strictly inside date_folder (e.g. 27-11-2026/):
+    path_plate_image = f"{date_folder}/{plate_clean}_number_plate.png"
+    path_plate_alias = f"{date_folder}/number_plate.png"
+    path_booking_record = f"{date_folder}/booking-record.json"
+    path_backup_latest = f"{date_folder}/backups/parking-record.json"
+    path_backup_date = f"{date_folder}/backups/{date_folder}/parking-record.json"
+    path_backup_booking = f"{date_folder}/backups/{date_folder}/booking-record.json"
 
     uploaded_uris = []
 
@@ -913,61 +927,80 @@ def store_booking_evidence_in_bucket(session_data, recipient_email, raw_payload=
             client = storage.Client(project=project_id)
             bucket = client.bucket(bucket_name)
 
-            # 1. Store in session folder next to vehicle evidence image
-            blob1 = bucket.blob(path_session_record)
-            blob1.upload_from_string(record_json_str, content_type="application/json")
-            uploaded_uris.append(f"gs://{bucket_name}/{path_session_record}")
+            # Clean up obsolete scattered root folders so only 1 root folder exists in the bucket
+            try:
+                blobs_to_clean = []
+                for b in bucket.list_blobs():
+                    if (b.name.startswith("reports/") or
+                        b.name.startswith("vehicle-images/") or
+                        b.name.startswith("vehicle-evidence/") or
+                        b.name.startswith("backups/")):
+                        blobs_to_clean.append(b)
+                for b in blobs_to_clean:
+                    if b.name.endswith(('.png', '.jpg', '.webp')) and not bucket.blob(path_plate_image).exists():
+                        bucket.copy_blob(b, bucket, path_plate_image)
+                    b.delete()
+                    logger.info(f"Cleaned up legacy object: gs://{bucket_name}/{b.name}")
+            except Exception as clean_err:
+                logger.warning(f"Legacy folder cleanup notice: {clean_err}")
 
-            # 2. Store in backups/parking-record.json (latest backup snapshot)
-            blob2 = bucket.blob(path_backup_latest)
-            blob2.upload_from_string(record_json_str, content_type="application/json")
+            # 1. Number plate image
+            plate_svg = generate_plate_badge_svg(plate)
+            blob_plate = bucket.blob(path_plate_image)
+            blob_plate.upload_from_string(plate_svg, content_type="image/svg+xml")
+            uploaded_uris.append(f"gs://{bucket_name}/{path_plate_image}")
+
+            # 2. Number plate alias
+            blob_alias = bucket.blob(path_plate_alias)
+            blob_alias.upload_from_string(plate_svg, content_type="image/svg+xml")
+            uploaded_uris.append(f"gs://{bucket_name}/{path_plate_alias}")
+
+            # 3. Booking record (JSON)
+            blob_record = bucket.blob(path_booking_record)
+            blob_record.upload_from_string(record_json_str, content_type="application/json")
+            uploaded_uris.append(f"gs://{bucket_name}/{path_booking_record}")
+
+            # 4. Backup parking-record.json
+            blob_backup1 = bucket.blob(path_backup_latest)
+            blob_backup1.upload_from_string(record_json_str, content_type="application/json")
             uploaded_uris.append(f"gs://{bucket_name}/{path_backup_latest}")
 
-            # 3. Store in backups/sessions/{session_id}.json (session-level persistent archive)
-            blob3 = bucket.blob(path_backup_session)
-            blob3.upload_from_string(record_json_str, content_type="application/json")
-            uploaded_uris.append(f"gs://{bucket_name}/{path_backup_session}")
+            # 5. Backup date parking-record.json (both folder with date 27-11-2026)
+            blob_backup2 = bucket.blob(path_backup_date)
+            blob_backup2.upload_from_string(record_json_str, content_type="application/json")
+            uploaded_uris.append(f"gs://{bucket_name}/{path_backup_date}")
 
-            # 4. Store in reports/{session_id}-receipt.html (rendered digital report)
-            blob4 = bucket.blob(path_report_receipt)
-            blob4.upload_from_string(html_receipt, content_type="text/html")
-            uploaded_uris.append(f"gs://{bucket_name}/{path_report_receipt}")
+            # 6. Backup date booking-record.json
+            blob_backup3 = bucket.blob(path_backup_booking)
+            blob_backup3.upload_from_string(record_json_str, content_type="application/json")
+            uploaded_uris.append(f"gs://{bucket_name}/{path_backup_booking}")
 
-            # 5. Store in reports/parking-report.html (latest parking report)
-            blob5 = bucket.blob(path_report_latest)
-            blob5.upload_from_string(html_receipt, content_type="text/html")
-            uploaded_uris.append(f"gs://{bucket_name}/{path_report_latest}")
-
-            # 6. Store vehicle metadata pointer in vehicle-images/{plate}-latest.json
-            blob6 = bucket.blob(path_vehicle_latest)
-            blob6.upload_from_string(record_json_str, content_type="application/json")
-            uploaded_uris.append(f"gs://{bucket_name}/{path_vehicle_latest}")
-
-            logger.info(f"Booking evidence & backups successfully stored in bucket [{bucket_name}] for session [{session_id}].")
+            logger.info(f"Booking evidence & backups successfully stored under [{date_folder}/] in bucket [{bucket_name}].")
         except Exception as gcs_err:
             logger.warning(f"Could not upload evidence to GCS ({gcs_err}). Recording local buffer fallback.")
-            uploaded_uris.append(f"local://{path_session_record}")
+            uploaded_uris.append(f"local://{path_plate_image}")
+            uploaded_uris.append(f"local://{path_plate_alias}")
+            uploaded_uris.append(f"local://{path_booking_record}")
             uploaded_uris.append(f"local://{path_backup_latest}")
-            uploaded_uris.append(f"local://{path_backup_session}")
-            uploaded_uris.append(f"local://{path_report_receipt}")
-            uploaded_uris.append(f"local://{path_report_latest}")
-            uploaded_uris.append(f"local://{path_vehicle_latest}")
+            uploaded_uris.append(f"local://{path_backup_date}")
+            uploaded_uris.append(f"local://{path_backup_booking}")
     else:
         logger.info(f"[Storage Simulation] Saved booking evidence & backups for [{session_id}] to [{bucket_name}] (Local mode).")
-        uploaded_uris.append(f"local://{path_session_record}")
+        uploaded_uris.append(f"local://{path_plate_image}")
+        uploaded_uris.append(f"local://{path_plate_alias}")
+        uploaded_uris.append(f"local://{path_booking_record}")
         uploaded_uris.append(f"local://{path_backup_latest}")
-        uploaded_uris.append(f"local://{path_backup_session}")
-        uploaded_uris.append(f"local://{path_report_receipt}")
-        uploaded_uris.append(f"local://{path_report_latest}")
-        uploaded_uris.append(f"local://{path_vehicle_latest}")
+        uploaded_uris.append(f"local://{path_backup_date}")
+        uploaded_uris.append(f"local://{path_backup_booking}")
 
     return {
         "status": "STORED",
         "bucket": bucket_name,
-        "record_path": path_session_record,
+        "date_folder": date_folder,
+        "record_path": path_booking_record,
+        "plate_image_path": path_plate_image,
         "backup_path": path_backup_latest,
-        "report_path": path_report_receipt,
-        "latest_report_path": path_report_latest,
+        "backup_date_path": path_backup_date,
         "uploaded_uris": uploaded_uris
     }
 

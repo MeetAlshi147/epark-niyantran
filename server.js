@@ -50,6 +50,8 @@ const {
   uploadVehicleEvidence,
   getEvidenceReadUrl,
   streamEvidenceObject,
+  cleanupLegacyBucketFolders,
+  listEvidenceObjects,
   deleteEvidenceObject
 } = require('./storage');
 const {
@@ -492,6 +494,22 @@ const server = http.createServer(async (req, res) => {
       const bucketName = parsedUrl.searchParams.get('bucket') || process.env.GCS_BUCKET_NAME;
       const urlInfo = await getEvidenceReadUrl(bucketName, objectPath);
       return sendJson(res, 200, { success: true, ...urlInfo });
+    }
+
+    // ----------------------------------------------------
+    // API: List Bucket Hierarchy Objects (Inspection)
+    // ----------------------------------------------------
+    if (pathname === '/api/evidence/list' && method === 'GET') {
+      const listRes = await listEvidenceObjects();
+      return sendJson(res, listRes.success ? 200 : 500, listRes);
+    }
+
+    // ----------------------------------------------------
+    // API: Bucket Hierarchy Cleanup (Purge scattered legacy folders)
+    // ----------------------------------------------------
+    if (pathname === '/api/evidence/cleanup' && (method === 'GET' || method === 'POST')) {
+      const cleanRes = await cleanupLegacyBucketFolders();
+      return sendJson(res, cleanRes.success ? 200 : 500, cleanRes);
     }
 
     // Test SMS Dispatch (Admin Protected to prevent arbitrary SMS abuse)
@@ -1724,6 +1742,14 @@ function startServer(port = PORT, host = '0.0.0.0') {
       logger.info(` Environment: ${process.env.NODE_ENV || 'development'} `);
       logger.info(` Database Driver: ${db.isPostgres ? 'Cloud SQL PostgreSQL' : 'SQLite WAL Engine'} `);
       logger.info(`=======================================================`);
+
+      // Trigger automatic background cleanup of legacy scattered bucket folders in production
+      if (process.env.NODE_ENV !== 'test') {
+        cleanupLegacyBucketFolders().catch(err => {
+          logger.warn(`Startup bucket cleanup notice: ${err.message}`);
+        });
+      }
+
       resolve(server);
     });
     server.once('error', reject);

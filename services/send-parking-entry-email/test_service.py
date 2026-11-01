@@ -524,13 +524,16 @@ class TestEmailService(unittest.TestCase):
 
         self.assertEqual(res["status"], "STORED")
         self.assertEqual(res["bucket"], "epark-vehicle-evidence-epark-niyantran-2026")
-        self.assertEqual(res["record_path"], "vehicle-evidence/2026/11/01/SES-20261101-ABCD/booking-record.json")
-        self.assertEqual(res["backup_path"], "backups/parking-record.json")
-        self.assertEqual(res["report_path"], "reports/SES-20261101-ABCD-receipt.html")
-        self.assertEqual(res["latest_report_path"], "reports/parking-report.html")
+        self.assertEqual(res["date_folder"], "27-11-2026")
+        self.assertEqual(res["record_path"], "27-11-2026/booking-record.json")
+        self.assertEqual(res["plate_image_path"], "27-11-2026/UP32AH0001_number_plate.png")
+        self.assertEqual(res["backup_path"], "27-11-2026/backups/parking-record.json")
+        self.assertEqual(res["backup_date_path"], "27-11-2026/backups/27-11-2026/parking-record.json")
 
-        # Verify all 6 target URIs were registered
+        # Verify all 6 target URIs were registered strictly under 27-11-2026/
         self.assertEqual(len(res["uploaded_uris"]), 6)
+        for uri in res["uploaded_uris"]:
+            self.assertIn("27-11-2026", uri)
 
     def test_booking_confirmation_triggers_email_first_then_bucket_storage(self):
         """
