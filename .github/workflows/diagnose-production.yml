@@ -30,50 +30,49 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
-      - name: Test Pub/Sub Specific Topics & Subscriptions
-        run: |
-          echo "================================================================="
-          echo "1. Testing Topic: parking-email-notifications"
-          echo "================================================================="
-          gcloud pubsub topics describe parking-email-notifications || echo "parking-email-notifications describe failed"
-
-          echo "================================================================="
-          echo "2. Testing Topic: vehicle-registration-events"
-          echo "================================================================="
-          gcloud pubsub topics describe vehicle-registration-events || echo "vehicle-registration-events describe failed"
-
-          echo "================================================================="
-          echo "3. Testing Known/Suspected Subscriptions"
-          echo "================================================================="
-          for sub in vehicle-registration-bq-sub parking-email-notifications-sub parking-email-sub send-parking-entry-email send-parking-entry-email-sub vehicle-registration-email-sub; do
-            echo "--- Testing Sub: $sub ---"
-            gcloud pubsub subscriptions describe "$sub" || echo "Subscription $sub not found or inaccessible"
-          done
-
       - name: Test Cloud Run Proxy & Internal Diagnostics
         run: |
           echo "================================================================="
-          echo "4. Starting Cloud Run Services Proxy..."
+          echo "Starting Cloud Run Services Proxy..."
           echo "================================================================="
           gcloud run services proxy send-parking-entry-email \
             --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
             --project="${{ vars.GCP_PROJECT_ID }}" \
             --port=8088 &
           PROXY_PID=$!
-          sleep 5
 
-          echo "--> [4a] Testing Health Probe via Proxy..."
-          curl -s -i http://localhost:8088/health || echo "Proxy health check failed"
+          echo "Waiting up to 30s for proxy to become ready on port 8088..."
+          READY=false
+          for i in {1..30}; do
+            if curl -s -m 2 http://localhost:8088/health >/dev/null 2>&1; then
+              echo "✓ Proxy is ready and responding on port 8088 (attempt $i)."
+              READY=true
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" != "true" ]; then
+            echo "❌ Proxy failed to become ready in 30 seconds."
+            exit 1
+          fi
+
+          echo "================================================================="
+          echo "--> [1] Testing Public Health Endpoint..."
+          echo "================================================================="
+          curl -s -i http://localhost:8088/health
           echo ""
 
-          echo "--> [4b] Testing Protected Diagnostic via Proxy (test_auth=false)..."
-          curl -s -H "X-Diagnostic-Token: epark-diag-secure-2026" \
-            "http://localhost:8088/diagnostic?test_auth=false" | jq . || true
-          echo ""
+          echo "================================================================="
+          echo "--> [2] Testing Protected Connectivity Diagnostic (test_auth=false)..."
+          echo "================================================================="
+          DIAG_NOAUTH=$(curl -s -H "X-Diagnostic-Token: epark-diag-secure-2026" "http://localhost:8088/diagnostic?test_auth=false")
+          echo "$DIAG_NOAUTH" | jq .
 
-          echo "--> [4c] Testing Protected Diagnostic via Proxy (test_auth=true - LIVE SMTP CHECK)..."
-          curl -s -H "X-Diagnostic-Token: epark-diag-secure-2026" \
-            "http://localhost:8088/diagnostic?test_auth=true" | jq . || true
-          echo ""
+          echo "================================================================="
+          echo "--> [3] Testing Controlled Live SMTP Auth Handshake (test_auth=true)..."
+          echo "================================================================="
+          DIAG_AUTH=$(curl -s -H "X-Diagnostic-Token: epark-diag-secure-2026" "http://localhost:8088/diagnostic?test_auth=true")
+          echo "$DIAG_AUTH" | jq .
 
           kill $PROXY_PID 2>/dev/null || true
