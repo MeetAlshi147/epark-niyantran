@@ -30,6 +30,51 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
+      - name: Inspect Cloud Run Service epark-niyantran Configuration & Environment
+        run: |
+          echo "================================================================="
+          echo "1. Cloud Run Service: epark-niyantran Traffic Allocation"
+          echo "================================================================="
+          gcloud run services describe epark-niyantran \
+            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --format="table(status.traffic)" || echo "Failed to describe traffic"
+
+          echo "================================================================="
+          echo "2. Current Production Revision & Service Account"
+          echo "================================================================="
+          gcloud run services describe epark-niyantran \
+            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --format="yaml(status.latestReadyRevisionName,spec.template.spec.serviceAccountName)" || echo "Failed to describe revision"
+
+          echo "================================================================="
+          echo "3. Existing Environment Variable Types (No Secrets Printed)"
+          echo "================================================================="
+          gcloud run services describe epark-niyantran \
+            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --format=json | jq -r '
+              .spec.template.spec.containers[0].env[]? | 
+              if .valueFrom.secretKeyRef then
+                "SECRET: \(.name) -> \(.valueFrom.secretKeyRef.name):\(.valueFrom.secretKeyRef.key)"
+              else
+                "LITERAL: \(.name) (length: \(.value | length // 0))"
+              end
+            ' || echo "Failed to parse env vars"
+
+          echo "================================================================="
+          echo "4. Secret Manager Version State (Masked, No Secrets Printed)"
+          echo "================================================================="
+          gcloud secrets versions list epark-database-url --project="${{ vars.GCP_PROJECT_ID }}" --format="table(name,state)" || true
+          gcloud secrets versions list epark-pii-hash-salt --project="${{ vars.GCP_PROJECT_ID }}" --format="table(name,state)" || true
+
+          echo "================================================================="
+          echo "5. Secret Manager IAM Bindings for Runtime Service Account"
+          echo "================================================================="
+          gcloud secrets get-iam-policy epark-database-url --project="${{ vars.GCP_PROJECT_ID }}" --format="table(bindings)" || true
+          gcloud secrets get-iam-policy epark-pii-hash-salt --project="${{ vars.GCP_PROJECT_ID }}" --format="table(bindings)" || true
+
       - name: Pre-install Cloud Run Proxy Component
         run: |
           echo "Pre-installing cloud-run-proxy component..."
