@@ -197,7 +197,8 @@ async function streamEvidenceObject(objectPath, res, reqMethod = 'GET') {
   const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
 
   const normalizedPath = String(objectPath || '').replace(/^\/+/, '');
-  const isAllowedPath = /^\d{2}-\d{2}-\d{4}\//.test(normalizedPath) ||
+  const isAllowedPath = /^\d{4}-\d{2}-\d{2}\//.test(normalizedPath) ||
+                        /^\d{2}-\d{2}-\d{4}\//.test(normalizedPath) ||
                         normalizedPath.startsWith('27-11-2026/') ||
                         normalizedPath.startsWith('vehicle-evidence/') ||
                         normalizedPath.startsWith('backups/') ||
