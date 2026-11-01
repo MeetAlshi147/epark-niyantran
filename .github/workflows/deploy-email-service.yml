@@ -59,13 +59,28 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
-      - name: Deploy Revision to Google Cloud Run
+      - name: Configure Docker Authentication for Artifact Registry
         run: |
-          cd services/send-parking-entry-email
-          
-          # Deploy Cloud Run service with existing Secret Manager secrets
+          gcloud auth configure-docker ${{ vars.GCP_REGION || 'asia-south1' }}-docker.pkg.dev --quiet
+
+      - name: Build & Push Container Image
+        env:
+          IMAGE_TAG: ${{ vars.GCP_REGION || 'asia-south1' }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GAR_REPOSITORY }}/send-parking-entry-email:${{ github.sha }}
+          IMAGE_LATEST: ${{ vars.GCP_REGION || 'asia-south1' }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GAR_REPOSITORY }}/send-parking-entry-email:latest
+        run: |
+          docker build \
+            --tag "$IMAGE_TAG" \
+            --tag "$IMAGE_LATEST" \
+            services/send-parking-entry-email
+          docker push "$IMAGE_TAG"
+          docker push "$IMAGE_LATEST"
+
+      - name: Deploy Revision to Google Cloud Run
+        env:
+          IMAGE_TAG: ${{ vars.GCP_REGION || 'asia-south1' }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GAR_REPOSITORY }}/send-parking-entry-email:${{ github.sha }}
+        run: |
           gcloud run deploy send-parking-entry-email \
-            --source=. \
+            --image="$IMAGE_TAG" \
             --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
             --clear-base-image \
             --set-secrets="EMAIL_USER=parking-email-sender:latest,EMAIL_PASSWORD=parking-email-password:latest" \
@@ -86,8 +101,7 @@ jobs:
           echo "Verifying Cloud Run Deployment & SMTP Status"
           echo "================================================================="
           
-          # Acquire identity token for Cloud Run authorization (since Cloud Run requires authentication)
-          ID_TOKEN=$(gcloud auth print-identity-token 2>/dev/null || echo "")
+          ID_TOKEN=$(gcloud auth print-identity-token --audiences="$SERVICE_URL" 2>/dev/null || gcloud auth print-identity-token 2>/dev/null || echo "")
           AUTH_HEADER=""
           if [ -n "$ID_TOKEN" ]; then
             AUTH_HEADER="Authorization: Bearer $ID_TOKEN"
