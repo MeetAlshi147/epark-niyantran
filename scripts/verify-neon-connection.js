@@ -246,6 +246,25 @@ async function run() {
     console.log(`    ✓ Verified 71 critical operational columns and exact PostgreSQL data types.`);
 
     // Foreign Keys
+    console.log('    Querying foreign keys via information_schema & pg_constraint...');
+    const fkPgCatalog = await client.query(`
+      SELECT
+        conrelid::regclass::text AS table_name,
+        a.attname AS column_name,
+        confrelid::regclass::text AS foreign_table_name,
+        af.attname AS foreign_column_name,
+        conname AS constraint_name
+      FROM pg_constraint c
+      JOIN pg_attribute a ON a.attnum = ANY(c.conkey) AND a.attrelid = c.conrelid
+      JOIN pg_attribute af ON af.attnum = ANY(c.confkey) AND af.attrelid = c.confrelid
+      JOIN pg_namespace n ON n.oid = c.connamespace
+      WHERE c.contype = 'f' AND n.nspname = 'public';
+    `);
+    console.log(`    ℹ pg_constraint returned ${fkPgCatalog.rows.length} foreign key(s):`);
+    for (const r of fkPgCatalog.rows) {
+      console.log(`      • ${r.table_name}.${r.column_name}->${r.foreign_table_name}.${r.foreign_column_name} (${r.constraint_name})`);
+    }
+
     const fkRes = await client.query(`
       SELECT
         tc.table_name,
@@ -260,6 +279,10 @@ async function run() {
       WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public';
     `);
     const foundFks = new Set(fkRes.rows.map(r => `${r.table_name}.${r.column_name}->${r.foreign_table_name}.${r.foreign_column_name}`));
+    console.log(`    ℹ information_schema returned ${foundFks.size} foreign-key relationship(s) in public schema:`);
+    for (const fk of foundFks) {
+      console.log(`      • ${fk}`);
+    }
     const REQUIRED_FKS = [
       'sessions.vehicle_plate->vehicles.plate',
       'sessions.slot_id->slots.slot_id',
