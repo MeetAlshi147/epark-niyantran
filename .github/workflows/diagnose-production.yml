@@ -93,3 +93,13 @@ jobs:
             -d "$PUBSUB_BODY"
 
           kill $PROXY_PID 2>/dev/null || true
+
+      - name: Inspect Vehicle Evidence GCS Bucket Objects & Backups
+        run: |
+          echo "================================================================="
+          echo "Inspecting GCS Bucket: epark-vehicle-evidence-${{ vars.GCP_PROJECT_ID }}"
+          echo "================================================================="
+          gcloud storage ls --recursive "gs://epark-vehicle-evidence-${{ vars.GCP_PROJECT_ID }}/**" || true
+          echo ""
+          echo "--> Content of backups/parking-record.json:"
+          gcloud storage cat "gs://epark-vehicle-evidence-${{ vars.GCP_PROJECT_ID }}/backups/parking-record.json" || true
