@@ -13,6 +13,14 @@ on:
           - 'full-initialization'
         default: 'read-only'
         required: true
+      credential_role:
+        description: 'Database role to verify (epark_app: runtime least-privilege, neondb_owner: admin)'
+        type: choice
+        options:
+          - 'epark_app'
+          - 'neondb_owner'
+        default: 'epark_app'
+        required: true
 
 # Concurrency guard
 concurrency:
@@ -39,7 +47,7 @@ jobs:
 
       - name: Execute Neon PostgreSQL Verifier
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ github.event.inputs.credential_role == 'epark_app' && (secrets.EPARK_APP_DATABASE_URL || secrets.DATABASE_URL) || secrets.DATABASE_URL }}
           OPERATION_MODE: ${{ github.event.inputs.operation_mode || 'read-only' }}
         run: |
           node scripts/verify-neon-connection.js

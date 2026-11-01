@@ -8,6 +8,19 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      traffic_percent:
+        description: 'Percentage of traffic to route to the new revision (0 for canary/health probe without live traffic, 100 for full cutover)'
+        required: true
+        default: '0'
+        type: choice
+        options:
+          - '0'
+          - '100'
+      confirm_cutover:
+        description: 'Type "DEPLOY" to confirm authorized manual deployment'
+        required: true
+        default: 'DEPLOY'
 
 # Prevent conflicting concurrent deployments
 concurrency:
@@ -17,6 +30,7 @@ concurrency:
 jobs:
   # ----------------------------------------------------------------------------
   # Stage 1: Continuous Integration & Automated Validation
+  # Runs on every push and PR to main. Never touches production.
   # ----------------------------------------------------------------------------
   test:
     name: Run Automated Test Suite
@@ -40,12 +54,13 @@ jobs:
 
   # ----------------------------------------------------------------------------
   # Stage 2: Build & Continuous Deployment to Google Cloud Run
-  # (Only runs on push to main branch; pull requests are validated but not deployed)
+  # STRICT REQUIREMENT: Only runs on manual workflow_dispatch with DEPLOY confirmation.
+  # Push-to-main NEVER triggers automatic production deployments.
   # ----------------------------------------------------------------------------
   deploy:
     name: Build & Deploy to Google Cloud Run
     needs: test
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.confirm_cutover == 'DEPLOY'
     runs-on: ubuntu-latest
 
     permissions:
@@ -102,13 +117,18 @@ jobs:
           flags: |
             --port=8080
             --min-instances=0
-            --max-instances=1
+            --max-instances=2
             --memory=512Mi
             --cpu=1
             --timeout=60s
             --allow-unauthenticated
+            --service-account=epark-run-app@epark-niyantran-2026.iam.gserviceaccount.com
+            --tag=canary
+            ${{ github.event.inputs.traffic_percent == '0' && '--no-traffic' || '' }}
+          secrets: |
+            DATABASE_URL=epark-database-url:latest
+            PII_HASH_SALT=epark-pii-hash-salt:latest
           env_vars: |
-            ALLOW_EPHEMERAL_DEMO_SQLITE=true
             GCP_PROJECT_ID=epark-niyantran-2026
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026
             ENABLE_PUBSUB=true
@@ -118,21 +138,70 @@ jobs:
             ENABLE_BIGQUERY=false
             BIGQUERY_DATASET=parking_operations
             BIGQUERY_TABLE=registration_events
-            PII_HASH_SALT=epark-niyantran-privacy-salt-2026
+            AUTO_MIGRATE=false
+            NODE_ENV=production
 
-      - name: Execute Live End-to-End Cloud Integration Verification
-        env:
-          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-          BIGQUERY_DATASET: ${{ vars.BIGQUERY_DATASET || 'parking_operations' }}
-          BIGQUERY_TABLE: ${{ vars.BIGQUERY_TABLE || 'registration_events' }}
+      - name: Resolve Canary Revision Target URL
+        id: resolve_target
+        run: |
+          REVISION_ID="${{ steps.deploy.outputs.revision }}"
+          REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
+          SERVICE="${{ vars.CLOUD_RUN_SERVICE_NAME || 'epark-niyantran' }}"
+          BASE_URL="${{ steps.deploy.outputs.url }}"
+
+          echo "Resolving target probe URL for revision: $REVISION_ID..."
+
+          # 1. Query direct revision URL from Cloud Run metadata
+          REV_DIRECT_URL=$(gcloud run revisions describe "$REVISION_ID" \
+            --region="$REGION" \
+            --format="value(status.url)" 2>/dev/null || echo "")
+
+          # 2. Query tagged canary URL from service metadata
+          CANARY_TAG_URL=$(gcloud run services describe "$SERVICE" \
+            --region="$REGION" \
+            --format="value(status.traffic.filter(tag=canary).url)" 2>/dev/null || echo "")
+
+          # 3. Deterministic fallback for Cloud Run tagged URLs
+          DERIVED_CANARY_URL="https://canary---${BASE_URL#https://}"
+
+          TARGET_URL="${REV_DIRECT_URL:-${CANARY_TAG_URL:-$DERIVED_CANARY_URL}}"
+
+          echo "=========================================================="
+          echo "Target Revision ID:  $REVISION_ID"
+          echo "Direct Revision URL: ${REV_DIRECT_URL:-None}"
+          echo "Canary Tag URL:      ${CANARY_TAG_URL:-None}"
+          echo "Selected Probe URL:  $TARGET_URL"
+          echo "Serving Base URL:    $BASE_URL"
+          echo "=========================================================="
+
+          echo "target_url=$TARGET_URL" >> $GITHUB_OUTPUT
+
+      - name: Execute Post-Deployment Read-Only Health Verification on Canary Revision
         run: |
           chmod +x scripts/*.sh
-          bash scripts/verify-cloud-integration.sh "${{ steps.deploy.outputs.url }}"
+          TARGET_URL="${{ steps.resolve_target.outputs.target_url }}"
+          echo "Executing read-only health probe against CANARY revision: $TARGET_URL"
+          bash scripts/verify-cloud-integration.sh "$TARGET_URL" --readonly
 
-      - name: Verify Deployment & Output Details
+      - name: Route Production Traffic (if 100% cutover requested)
+        if: github.event.inputs.traffic_percent == '100'
+        run: |
+          echo "Migrating 100% production traffic to new revision: ${{ steps.deploy.outputs.revision }}..."
+          gcloud run services update-traffic ${{ vars.CLOUD_RUN_SERVICE_NAME || 'epark-niyantran' }} \
+            --region=${{ vars.GCP_REGION || 'asia-south1' }} \
+            --to-revisions=${{ steps.deploy.outputs.revision }}=100
+          echo "✓ 100% traffic successfully routed to ${{ steps.deploy.outputs.revision }}."
+
+      - name: Deployment Summary & Rollback Reference
         run: |
           echo "=========================================================="
-          echo "🎉 eParkNiyantran Cloud Run Deployment Succeeded!"
-          echo "🌐 Live Service URL: ${{ steps.deploy.outputs.url }}"
+          echo "🎉 eParkNiyantran Cloud Run Revision Deployed Successfully!"
+          echo "🌐 Revision URL:    ${{ steps.deploy.outputs.url }}"
           echo "📦 Revision ID:     ${{ steps.deploy.outputs.revision }}"
+          echo "🚦 Traffic Percent: ${{ github.event.inputs.traffic_percent }}%"
+          echo "----------------------------------------------------------"
+          echo "Immediate Rollback Command (Revert to prior revision):"
+          echo "  gcloud run services update-traffic ${{ vars.CLOUD_RUN_SERVICE_NAME || 'epark-niyantran' }} \\"
+          echo "    --region=${{ vars.GCP_REGION || 'asia-south1' }} \\"
+          echo "    --to-revisions=epark-niyantran-00028-qrp=100"
           echo "=========================================================="

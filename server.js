@@ -17,7 +17,7 @@ const {
   checkRateLimit,
   verifyAdminAuth
 } = require('./security');
-const { db, recordAudit } = require('./database');
+const { db, recordAudit, initPromise } = require('./database');
 const {
   DEFAULT_TARIFF,
   calculateParkingCharge,
@@ -1745,29 +1745,36 @@ const server = http.createServer(async (req, res) => {
  */
 function startServer(port = PORT, host = '0.0.0.0') {
   return new Promise((resolve, reject) => {
-    server.listen(port, host, () => {
-      const addr = server.address();
-      const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-      logger.info(`=======================================================`);
-      logger.info(` eParkNiyantran SERVER RUNNING (Cloud Run Ready) `);
-      logger.info(` Listening: http://${host}:${actualPort} `);
-      logger.info(` Environment: ${process.env.NODE_ENV || 'development'} `);
-      logger.info(` Database Driver: ${db.isPostgres ? 'Cloud SQL PostgreSQL' : 'SQLite WAL Engine'} `);
-      logger.info(`=======================================================`);
+    // Fail-closed startup: ensure database initialization completes before binding listener
+    const startupGate = initPromise || Promise.resolve();
+    startupGate.then(() => {
+      server.listen(port, host, () => {
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        logger.info(`=======================================================`);
+        logger.info(` eParkNiyantran SERVER RUNNING (Cloud Run Ready) `);
+        logger.info(` Listening: http://${host}:${actualPort} `);
+        logger.info(` Environment: ${process.env.NODE_ENV || 'development'} `);
+        logger.info(` Database Driver: ${db.isPostgres ? 'Neon / Cloud SQL PostgreSQL' : 'SQLite WAL Engine'} `);
+        logger.info(`=======================================================`);
 
-      // Trigger automatic background cleanup of legacy scattered bucket folders in production
-      if (process.env.NODE_ENV !== 'test') {
-        cleanupLegacyBucketFolders().catch(err => {
-          logger.warn(`Startup bucket cleanup notice: ${err.message}`);
-        });
-        seedSpecificSession('SES-20261101-80MX', '2026-11-01').catch(err => {
-          logger.warn(`Startup bucket seed notice: ${err.message}`);
-        });
-      }
+        // Trigger automatic background cleanup of legacy scattered bucket folders in production
+        if (process.env.NODE_ENV !== 'test') {
+          cleanupLegacyBucketFolders().catch(err => {
+            logger.warn(`Startup bucket cleanup notice: ${err.message}`);
+          });
+          seedSpecificSession('SES-20261101-80MX', '2026-11-01').catch(err => {
+            logger.warn(`Startup bucket seed notice: ${err.message}`);
+          });
+        }
 
-      resolve(server);
+        resolve(server);
+      });
+      server.once('error', reject);
+    }).catch(err => {
+      logger.error('CRITICAL: Server startup aborted due to database initialization failure:', err);
+      reject(err);
     });
-    server.once('error', reject);
   });
 }
 

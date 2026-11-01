@@ -306,6 +306,14 @@ const db = {
   async checkHealth() {
     const start = Date.now();
     try {
+      if (initError) {
+        return {
+          status: 'unhealthy',
+          latencyMs: Date.now() - start,
+          driver: isPostgres ? 'postgresql' : 'sqlite',
+          error: `Database initialization failed: ${initError.message}`
+        };
+      }
       if (process.env.NODE_ENV === 'production' && !isPostgres) {
         if (process.env.ALLOW_EPHEMERAL_DEMO_SQLITE === 'true') {
           sqliteDb.prepare('SELECT 1').get();
@@ -357,22 +365,138 @@ const db = {
   }
 };
 
+let initError = null;
+
+/**
+ * Strict schema requirements for PostgreSQL production validation (fail-closed)
+ */
+const REQUIRED_PG_SCHEMA = {
+  tables: [
+    'vehicles', 'slots', 'sessions', 'evidence', 'payments',
+    'notifications', 'audit_events', 'tariff_configs',
+    'driver_contacts', 'otp_verifications', 'outbox_events'
+  ],
+  criticalColumns: {
+    vehicles: ['plate', 'category', 'rc_status', 'is_banned', 'created_at'],
+    slots: ['slot_id', 'category', 'zone', 'is_occupied', 'current_session_id', 'sensor_status'],
+    sessions: ['session_id', 'vehicle_plate', 'slot_id', 'category', 'entry_time', 'status', 'tariff_version', 'total_amount'],
+    evidence: ['evidence_id', 'session_id', 'capture_type', 'gcs_bucket', 'gcs_object_path', 'timestamp'],
+    payments: ['payment_id', 'session_id', 'vehicle_plate', 'amount', 'status', 'method'],
+    notifications: ['notification_id', 'recipient_phone', 'message_type', 'status', 'scheduled_time'],
+    audit_events: ['audit_id', 'entity_type', 'entity_id', 'action', 'operator_id', 'timestamp'],
+    tariff_configs: ['config_key', 'config_value', 'updated_at'],
+    driver_contacts: ['contact_id', 'phone', 'created_at'],
+    otp_verifications: ['otp_id', 'destination', 'otp_type', 'otp_hash', 'expires_at'],
+    outbox_events: ['event_id', 'event_type', 'aggregate_type', 'aggregate_id', 'payload', 'status', 'created_at']
+  },
+  foreignKeys: [
+    { table: 'sessions', column: 'vehicle_plate', foreignTable: 'vehicles', foreignColumn: 'plate' },
+    { table: 'sessions', column: 'slot_id', foreignTable: 'slots', foreignColumn: 'slot_id' },
+    { table: 'sessions', column: 'contact_id', foreignTable: 'driver_contacts', foreignColumn: 'contact_id' },
+    { table: 'evidence', column: 'session_id', foreignTable: 'sessions', foreignColumn: 'session_id' },
+    { table: 'payments', column: 'session_id', foreignTable: 'sessions', foreignColumn: 'session_id' }
+  ]
+};
+
+async function verifyPostgreSqlSchema(pool) {
+  // 1. Verify all 11 required tables exist in public schema
+  const tablesRes = await pool.query(
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1)",
+    [REQUIRED_PG_SCHEMA.tables]
+  );
+  const existingTables = new Set(tablesRes.rows.map(r => r.table_name));
+  const missingTables = REQUIRED_PG_SCHEMA.tables.filter(t => !existingTables.has(t));
+  if (missingTables.length > 0) {
+    throw new Error(`[Schema Validation Failed] Missing required tables: ${missingTables.join(', ')}`);
+  }
+
+  // 2. Verify critical columns exist across all tables
+  const colsRes = await pool.query(
+    "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY($1)",
+    [REQUIRED_PG_SCHEMA.tables]
+  );
+  const existingColsByTable = {};
+  for (const row of colsRes.rows) {
+    if (!existingColsByTable[row.table_name]) {
+      existingColsByTable[row.table_name] = new Set();
+    }
+    existingColsByTable[row.table_name].add(row.column_name);
+  }
+
+  const missingColumns = [];
+  for (const [table, cols] of Object.entries(REQUIRED_PG_SCHEMA.criticalColumns)) {
+    const tableCols = existingColsByTable[table] || new Set();
+    for (const col of cols) {
+      if (!tableCols.has(col)) {
+        missingColumns.push(`${table}.${col}`);
+      }
+    }
+  }
+  if (missingColumns.length > 0) {
+    throw new Error(`[Schema Validation Failed] Missing critical columns: ${missingColumns.join(', ')}`);
+  }
+
+  // 3. Verify critical foreign-key constraints exist
+  const fkRes = await pool.query(`
+    SELECT
+      tc.table_name,
+      kcu.column_name,
+      ccu.table_name AS foreign_table_name,
+      ccu.column_name AS foreign_column_name
+    FROM information_schema.table_constraints AS tc
+    JOIN information_schema.key_column_usage AS kcu
+      ON tc.constraint_name = kcu.constraint_name
+      AND tc.table_schema = kcu.table_schema
+    JOIN information_schema.constraint_column_usage AS ccu
+      ON ccu.constraint_name = tc.constraint_name
+      AND ccu.table_schema = tc.table_schema
+    WHERE tc.constraint_type = 'FOREIGN KEY'
+      AND tc.table_schema = 'public';
+  `);
+
+  const existingFks = new Set(fkRes.rows.map(r =>
+    `${r.table_name}.${r.column_name}->${r.foreign_table_name}.${r.foreign_column_name}`
+  ));
+
+  const missingFks = [];
+  for (const fk of REQUIRED_PG_SCHEMA.foreignKeys) {
+    const key = `${fk.table}.${fk.column}->${fk.foreignTable}.${fk.foreignColumn}`;
+    if (!existingFks.has(key)) {
+      missingFks.push(key);
+    }
+  }
+  if (missingFks.length > 0) {
+    throw new Error(`[Schema Validation Failed] Missing critical foreign-key constraints: ${missingFks.join(', ')}`);
+  }
+
+  logger.info(`[PostgreSQL Schema Verified] All ${REQUIRED_PG_SCHEMA.tables.length} tables, critical columns, and foreign-key constraints verified in schema public.`);
+}
+
 /**
  * Initialize Tables & Seed Default Configuration
  */
 async function initializeDatabase() {
   if (isPostgres) {
-    // Read and apply migration DDL on PostgreSQL
-    const migration1 = path.join(__dirname, 'migrations', '001_initial_schema.sql');
-    if (fs.existsSync(migration1)) {
-      const ddl1 = fs.readFileSync(migration1, 'utf8');
-      await db.exec(ddl1);
+    if (process.env.AUTO_MIGRATE === 'true') {
+      logger.info('[PostgreSQL] AUTO_MIGRATE=true: applying schema migration DDL...');
+      // Fail closed: do NOT swallow migration errors when AUTO_MIGRATE=true
+      const migration1 = path.join(__dirname, 'migrations', '001_initial_schema.sql');
+      if (fs.existsSync(migration1)) {
+        const ddl1 = fs.readFileSync(migration1, 'utf8');
+        await db.exec(ddl1);
+      }
+      const migration2 = path.join(__dirname, 'migrations', '002_vehicle_registration_workflow.sql');
+      if (fs.existsSync(migration2)) {
+        const ddl2 = fs.readFileSync(migration2, 'utf8');
+        await db.exec(ddl2);
+      }
+      logger.info('[PostgreSQL] Migration DDL applied successfully.');
+    } else {
+      logger.info('[PostgreSQL] AUTO_MIGRATE not set. Validating PostgreSQL schema for runtime role (fail-closed)...');
     }
-    const migration2 = path.join(__dirname, 'migrations', '002_vehicle_registration_workflow.sql');
-    if (fs.existsSync(migration2)) {
-      const ddl2 = fs.readFileSync(migration2, 'utf8');
-      await db.exec(ddl2);
-    }
+
+    // Fail closed: Validate tables, critical columns and foreign keys; throws on missing elements or query failure
+    await verifyPostgreSqlSchema(pgPool);
   } else {
     // SQLite Schema
     await db.exec(`
@@ -575,52 +699,60 @@ async function initializeDatabase() {
   const slotCount = parseInt(slotCountRow ? slotCountRow.count : 0, 10);
 
   if (slotCount === 0) {
-    // 12 Two-Wheeler bays (Zone A)
-    for (let i = 1; i <= 12; i++) {
-      const slotId = `2W-${String(i).padStart(2, '0')}`;
-      await db.run(
-        `INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
-         VALUES (?, ?, ?, 0, NULL, 'ONLINE', ?)
-         ON CONFLICT (slot_id) DO NOTHING`,
-        slotId, '2W', 'Zone A (Two-Wheelers)', `ESP32-NODE-2W-${i}`
-      );
-    }
+    if (isPostgres && process.env.NODE_ENV === 'production' && process.env.ALLOW_PROD_SLOT_SEEDING !== 'true') {
+      logger.warn('[PostgreSQL] slots table is empty in production, but automatic seeding is blocked to prevent accidental overwrites. Set ALLOW_PROD_SLOT_SEEDING=true if initial seed is intended.');
+    } else {
+      // 12 Two-Wheeler bays (Zone A)
+      for (let i = 1; i <= 12; i++) {
+        const slotId = `2W-${String(i).padStart(2, '0')}`;
+        await db.run(
+          `INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
+           VALUES (?, ?, ?, 0, NULL, 'ONLINE', ?)
+           ON CONFLICT (slot_id) DO NOTHING`,
+          slotId, '2W', 'Zone A (Two-Wheelers)', `ESP32-NODE-2W-${i}`
+        );
+      }
 
-    // 16 Four-Wheeler bays (Zone B)
-    for (let i = 1; i <= 16; i++) {
-      const slotId = `4W-${String(i).padStart(2, '0')}`;
-      await db.run(
-        `INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
-         VALUES (?, ?, ?, 0, NULL, 'ONLINE', ?)
-         ON CONFLICT (slot_id) DO NOTHING`,
-        slotId, '4W', 'Zone B (Four-Wheelers)', `ESP32-NODE-4W-${i}`
-      );
+      // 16 Four-Wheeler bays (Zone B)
+      for (let i = 1; i <= 16; i++) {
+        const slotId = `4W-${String(i).padStart(2, '0')}`;
+        await db.run(
+          `INSERT INTO slots (slot_id, category, zone, is_occupied, current_session_id, sensor_status, hardware_esp32_id)
+           VALUES (?, ?, ?, 0, NULL, 'ONLINE', ?)
+           ON CONFLICT (slot_id) DO NOTHING`,
+          slotId, '4W', 'Zone B (Four-Wheelers)', `ESP32-NODE-4W-${i}`
+        );
+      }
     }
   }
 
-  // Seed initial mock vehicles
+  // Seed initial mock vehicles (SQLite / Dev only; skipped in PostgreSQL production)
   const vehicleCountRow = await db.get('SELECT COUNT(*) as count FROM vehicles');
   const vehicleCount = parseInt(vehicleCountRow ? vehicleCountRow.count : 0, 10);
 
   if (vehicleCount === 0) {
-    for (const [plate, v] of Object.entries(MOCK_MPARIVAHAN_DATABASE)) {
-      await db.run(
-        `INSERT INTO vehicles (plate, category, owner_name, phone, make_model, color, rc_status, is_banned, ban_until, has_pending_fine, pending_fine_amount, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (plate) DO NOTHING`,
-        plate,
-        v.category,
-        v.owner,
-        v.phone,
-        v.makeModel,
-        v.color,
-        v.rcStatus,
-        v.isBanned ? 1 : 0,
-        v.banUntil,
-        v.hasPendingFine ? 1 : 0,
-        v.pendingFineAmount,
-        new Date().toISOString()
-      );
+    if (isPostgres && process.env.NODE_ENV === 'production') {
+      logger.info('[PostgreSQL] Production environment detected: skipping mock vehicle seeding.');
+    } else {
+      for (const [plate, v] of Object.entries(MOCK_MPARIVAHAN_DATABASE)) {
+        await db.run(
+          `INSERT INTO vehicles (plate, category, owner_name, phone, make_model, color, rc_status, is_banned, ban_until, has_pending_fine, pending_fine_amount, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (plate) DO NOTHING`,
+          plate,
+          v.category,
+          v.owner,
+          v.phone,
+          v.makeModel,
+          v.color,
+          v.rcStatus,
+          v.isBanned ? 1 : 0,
+          v.banUntil,
+          v.hasPendingFine ? 1 : 0,
+          v.pendingFineAmount,
+          new Date().toISOString()
+        );
+      }
     }
   }
 
@@ -661,13 +793,20 @@ async function recordAudit(entityType, entityId, action, operatorId, oldValue, n
   return auditId;
 }
 
-// Automatically initialize schema on load
-initializeDatabase().catch(err => {
-  logger.error('Database initialization error:', err);
+// Automatically initialize schema on load (fail-closed in production)
+const initPromise = initializeDatabase().catch(err => {
+  initError = err;
+  logger.error('CRITICAL: Database initialization failed:', err);
+  if (process.env.NODE_ENV === 'production') {
+    logger.error('FATAL: Halting process due to database schema verification failure.');
+    process.exit(1);
+  }
+  throw err;
 });
 
 module.exports = {
   db,
+  initPromise,
   recordAudit,
   initializeDatabase,
   convertPlaceholders,
