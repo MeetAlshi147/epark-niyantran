@@ -174,35 +174,41 @@ jobs:
       - name: Resolve Canary Revision Target URL
         id: resolve_target
         run: |
-          REVISION_ID="${{ steps.deploy.outputs.revision }}"
           REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
           SERVICE="${{ vars.CLOUD_RUN_SERVICE_NAME || 'epark-niyantran' }}"
           BASE_URL="${{ steps.deploy.outputs.url }}"
 
-          if [ -z "$REVISION_ID" ]; then
-            echo "❌ FATAL: Deploy step did not return a valid revision ID." >&2
-            exit 1
-          fi
+          echo "Resolving active canary revision and target URL from Cloud Run metadata..."
 
-          echo "Resolving verified probe URL for revision: $REVISION_ID..."
-
-          # Query service and revision status with short retry loop if needed
           CANARY_TAG_REVISION=""
           CANARY_TAG_URL=""
           REV_DIRECT_URL=""
+          REVISION_ID="${{ steps.deploy.outputs.revision }}"
 
           for attempt in 1 2 3 4 5; do
             SERVICE_JSON=$(gcloud run services describe "$SERVICE" --region="$REGION" --format=json 2>/dev/null || echo "{}")
             CANARY_TAG_REVISION=$(echo "$SERVICE_JSON" | jq -r '.status.traffic[]? | select(.tag == "canary") | .revisionName // empty' 2>/dev/null || true)
             CANARY_TAG_URL=$(echo "$SERVICE_JSON" | jq -r '.status.traffic[]? | select(.tag == "canary") | .url // empty' 2>/dev/null || true)
+            LATEST_REVISION=$(echo "$SERVICE_JSON" | jq -r '.status.latestCreatedRevisionName // empty' 2>/dev/null || true)
 
-            REV_DIRECT_URL=$(gcloud run revisions describe "$REVISION_ID" --region="$REGION" --format="value(status.url)" 2>/dev/null || true)
+            if [ -z "$REVISION_ID" ]; then
+              REVISION_ID="${CANARY_TAG_REVISION:-$LATEST_REVISION}"
+            fi
+
+            if [ -n "$REVISION_ID" ]; then
+              REV_DIRECT_URL=$(gcloud run revisions describe "$REVISION_ID" --region="$REGION" --format="value(status.url)" 2>/dev/null || true)
+            fi
 
             if [ -n "$CANARY_TAG_URL" ] || [ -n "$REV_DIRECT_URL" ]; then
               break
             fi
             sleep 2
           done
+
+          if [ -z "$REVISION_ID" ]; then
+            echo "❌ FATAL: Could not discover newly created canary revision ID from service metadata." >&2
+            exit 1
+          fi
 
           echo "=========================================================="
           echo "Expected Revision ID:     $REVISION_ID"
