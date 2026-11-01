@@ -27,7 +27,7 @@ gcloud run deploy "$SERVICE_NAME" \
   --region="$REGION" \
   --clear-base-image \
   --set-secrets="EMAIL_USER=parking-email-sender:latest,EMAIL_PASSWORD=parking-email-password:latest" \
-  --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,ENABLE_FIRESTORE=false,FIRESTORE_COLLECTION=email_delivery_idempotency,DIAGNOSTIC_TOKEN=epark-diag-secure-2026" \
+  --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,GCS_BUCKET_NAME=epark-vehicle-evidence-$PROJECT_ID,ENABLE_FIRESTORE=false,FIRESTORE_COLLECTION=email_delivery_idempotency,DIAGNOSTIC_TOKEN=epark-diag-secure-2026" \
   --memory=256Mi \
   --timeout=60s \
   --min-instances=0 \

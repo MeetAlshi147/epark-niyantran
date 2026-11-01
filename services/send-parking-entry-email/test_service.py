@@ -24,6 +24,7 @@ from main import (
     sanitize_recipient_email,
     authenticate_smtp_safely,
     render_email_content,
+    store_booking_evidence_in_bucket,
     hello_pubsub,
     run_smtp_diagnostics,
     state_store,
@@ -490,6 +491,144 @@ class TestEmailService(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertIn("No valid recipient email provided", body)
             mock_send.assert_not_called()
+
+    # --------------------------------------------------------------------------
+    # 11. Vehicle Evidence Bucket Storage & Backup Trigger Tests
+    # --------------------------------------------------------------------------
+    def test_store_booking_evidence_in_bucket_structure_and_backups(self):
+        """
+        Validates that all vehicle booking details from Step 5 are formatted properly
+        and stored in the vehicle evidence bucket with coordinated backup snapshots.
+        """
+        session_data = {
+            "session_id": "SES-20261101-ABCD",
+            "plate": "UP32AH0001",
+            "bay": "4W-02",
+            "zone": "Zone B",
+            "make_model": "Standard Vehicle",
+            "entry_time": "2026-11-01T10:00:00Z",
+            "customer_name": "Meet Alshi",
+            "driver_phone": "8698461704",
+            "category": "4W (Four-Wheeler / LMV)",
+            "vehicle_class": "LMV (Car/SUV)",
+            "verification_status": "VERIFIED",
+            "evidence_uri": "gs://epark-vehicle-evidence-epark-niyantran-2026/vehicle-evidence/2026/11/01/SES-20261101-ABCD/evidence.png"
+        }
+
+        recipient_email = "meetalshi19@gmail.com"
+        raw_payload = {"phone": "8698461704", "vehicle_category": "4W"}
+
+        res = store_booking_evidence_in_bucket(session_data, recipient_email, raw_payload)
+
+        self.assertEqual(res["status"], "STORED")
+        self.assertEqual(res["bucket"], "epark-vehicle-evidence-epark-niyantran-2026")
+        self.assertEqual(res["record_path"], "vehicle-evidence/2026/11/01/SES-20261101-ABCD/booking-record.json")
+        self.assertEqual(res["backup_path"], "backups/parking-record.json")
+        self.assertEqual(res["report_path"], "reports/SES-20261101-ABCD-receipt.html")
+        self.assertEqual(res["latest_report_path"], "reports/parking-report.html")
+
+        # Verify all 6 target URIs were registered
+        self.assertEqual(len(res["uploaded_uris"]), 6)
+
+    def test_booking_confirmation_triggers_email_first_then_bucket_storage(self):
+        """
+        Verifies the strict operational sequence:
+        1. Confirmation email is sent via Gmail SMTP FIRST
+        2. Booking evidence & backup records are automatically stored in the bucket SECOND
+        """
+        execution_order = []
+
+        def mock_send(recipient, data):
+            execution_order.append("EMAIL_SENT")
+
+        def mock_store(data, recipient, raw):
+            execution_order.append("BUCKET_STORED")
+            return {"status": "STORED", "uploaded_uris": ["gs://epark-vehicle-evidence/test"]}
+
+        payload = {
+            "session_id": "SES-STEP5-CONFIRM",
+            "customer_name": "Meet Alshi",
+            "email": "meetalshi19@gmail.com",
+            "driver_phone": "8698461704",
+            "plate_number": "UP32AH0001",
+            "vehicle_category": "4W",
+            "parking_slot": "4W-02",
+            "parking_zone": "Zone B",
+            "vehicle_make_model": "Standard Vehicle",
+            "verification_status": "VERIFIED",
+            "evidence_uri": "gs://epark-vehicle-evidence/evidence.jpg",
+            "entry_timestamp": "2026-11-01T10:15:00Z"
+        }
+        b64_data = base64.b64encode(json.dumps(payload).encode()).decode()
+        req = MockRequest(json_data={"message": {"data": b64_data, "messageId": "MSG-STEP5-01"}})
+
+        with patch("main.send_parking_email", side_effect=mock_send), \
+             patch("main.store_booking_evidence_in_bucket", side_effect=mock_store):
+            body, code = hello_pubsub(req)
+            self.assertEqual(code, 200)
+            res_obj = json.loads(body)
+            self.assertEqual(res_obj.get("status"), "delivered")
+            self.assertIn("evidence_backup", res_obj)
+
+            # Strict ordering assertion: Email must precede bucket storage
+            self.assertEqual(execution_order, ["EMAIL_SENT", "BUCKET_STORED"])
+
+    def test_failed_email_halts_execution_and_never_stores_in_bucket(self):
+        """
+        Guarantees that if the email message fails to send (e.g. Gmail 454 rate-limit or connection drop),
+        no bucket storage occurs and the transaction fails cleanly with a retryable code.
+        """
+        payload = {
+            "session_id": "SES-FAIL-NO-BUCKET",
+            "email": "customer@gmail.com",
+            "plate_number": "MH12AB9999",
+            "parking_slot": "4W-05"
+        }
+        b64_data = base64.b64encode(json.dumps(payload).encode()).decode()
+        req = MockRequest(json_data={"message": {"data": b64_data, "messageId": "MSG-FAIL-01"}})
+
+        with patch("main.send_parking_email", side_effect=smtplib.SMTPAuthenticationError(454, b"Too many login attempts")), \
+             patch("main.store_booking_evidence_in_bucket") as mock_store:
+            res = hello_pubsub(req)
+            code = res[1]
+            self.assertEqual(code, 503)
+            # Critical guarantee: Bucket storage must NEVER be executed if email send fails
+            mock_store.assert_not_called()
+
+    def test_gcs_storage_client_uploads_all_expected_blobs(self):
+        """
+        Tests real or mocked Google Cloud Storage client interaction, ensuring blobs are
+        created with correct content types (application/json and text/html).
+        """
+        mock_storage_module = MagicMock()
+        mock_client = MagicMock()
+        mock_bucket = MagicMock()
+        mock_blob = MagicMock()
+
+        mock_storage_module.Client.return_value = mock_client
+        mock_client.bucket.return_value = mock_bucket
+        mock_bucket.blob.return_value = mock_blob
+
+        session_data = {
+            "session_id": "SES-GCS-001",
+            "plate": "UP32AH0001",
+            "bay": "4W-03",
+            "zone": "Zone B",
+            "make_model": "Standard Vehicle",
+            "entry_time": "2026-11-01T12:00:00Z",
+            "customer_name": "Meet Alshi",
+            "driver_phone": "8698461704"
+        }
+
+        with patch.dict(os.environ, {"ENABLE_GCS_STORAGE": "true", "GCS_BUCKET_NAME": "test-evidence-bucket"}), \
+             patch("main.STORAGE_AVAILABLE", True), \
+             patch("main.storage", mock_storage_module):
+            res = store_booking_evidence_in_bucket(session_data, "meetalshi0147@gmail.com")
+            self.assertEqual(res["status"], "STORED")
+            self.assertEqual(res["bucket"], "test-evidence-bucket")
+            # 6 blobs uploaded: session record, latest backup, session backup, session receipt, latest report, vehicle pointer
+            self.assertEqual(mock_bucket.blob.call_count, 6)
+            self.assertEqual(mock_blob.upload_from_string.call_count, 6)
 
 
 if __name__ == "__main__":

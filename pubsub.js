@@ -194,11 +194,16 @@ async function publishOutboxEvent(eventOrId) {
           session_id: standardizedEvent.registration_id || rawPayload.session_id,
           registration_id: standardizedEvent.registration_id || rawPayload.registration_id,
           customer_name: rawPayload.customer_name || rawPayload.owner_name || 'Valued Customer',
+          driver_phone: rawPayload.driver_phone || rawPayload.driverMobile || rawPayload.phone || null,
           email: customerEmail,
           plate_number: standardizedEvent.plate_number,
+          vehicle_category: standardizedEvent.vehicle_category || rawPayload.vehicle_category || rawPayload.category || '4W',
+          vehicle_class: rawPayload.vehicle_class || (standardizedEvent.vehicle_category === '2W' ? '2W (Two-Wheeler / Motorcycle)' : 'LMV (Car/SUV)'),
           parking_slot: standardizedEvent.parking_slot,
           parking_zone: standardizedEvent.parking_zone || 'Zone B',
           vehicle_make_model: rawPayload.vehicle_make_model || rawPayload.make_model || 'Standard Vehicle',
+          verification_status: standardizedEvent.verification_status || 'VERIFIED',
+          evidence_uri: standardizedEvent.evidence_uri || rawPayload.evidence_uri || null,
           entry_timestamp: standardizedEvent.entry_timestamp || new Date().toISOString()
         };
 

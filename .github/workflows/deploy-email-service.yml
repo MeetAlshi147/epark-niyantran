@@ -1,18 +1,24 @@
 name: Deploy Email Dispatcher to Cloud Run
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'services/send-parking-entry-email/**'
+      - '.github/workflows/deploy-email-service.yml'
   workflow_dispatch:
     inputs:
       enable_firestore:
         description: 'Enable Firestore Persistent Idempotency (true/false)'
         type: boolean
         default: false
-        required: true
+        required: false
       test_auth_after_deploy:
         description: 'Run Stage 6 SMTP Authentication Diagnostic after deployment'
         type: boolean
         default: false
-        required: true
+        required: false
 
 concurrency:
   group: email-service-deployment
@@ -84,7 +90,7 @@ jobs:
             --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
             --clear-base-image \
             --set-secrets="EMAIL_USER=parking-email-sender:latest,EMAIL_PASSWORD=parking-email-password:latest" \
-            --set-env-vars="GCP_PROJECT_ID=${{ vars.GCP_PROJECT_ID }},ENABLE_FIRESTORE=${{ github.event.inputs.enable_firestore }},FIRESTORE_COLLECTION=email_delivery_idempotency,DIAGNOSTIC_TOKEN=epark-diag-secure-2026" \
+            --set-env-vars="GCP_PROJECT_ID=${{ vars.GCP_PROJECT_ID }},GCS_BUCKET_NAME=epark-vehicle-evidence-${{ vars.GCP_PROJECT_ID }},ENABLE_FIRESTORE=${{ github.event.inputs.enable_firestore || 'false' }},FIRESTORE_COLLECTION=email_delivery_idempotency,DIAGNOSTIC_TOKEN=epark-diag-secure-2026" \
             --memory=256Mi \
             --timeout=60s \
             --min-instances=0 \
@@ -94,7 +100,7 @@ jobs:
       - name: Run Controlled Diagnostic Verification
         env:
           SERVICE_URL: https://send-parking-entry-email-492781508307.asia-south1.run.app
-          TEST_AUTH: ${{ github.event.inputs.test_auth_after_deploy }}
+          TEST_AUTH: ${{ github.event.inputs.test_auth_after_deploy || 'false' }}
           PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
         run: |
           echo "================================================================="
