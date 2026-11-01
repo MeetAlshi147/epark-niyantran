@@ -25,8 +25,8 @@ echo "--> Deploying revision to Cloud Run..."
 gcloud run deploy "$SERVICE_NAME" \
   --source=. \
   --region="$REGION" \
-  --set-secrets="EMAIL_USER=parking-email-sender:latest,EMAIL_PASSWORD=parking-email-password:latest,DIAGNOSTIC_TOKEN=parking-email-diagnostic-token:latest" \
-  --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,ENABLE_FIRESTORE=true,FIRESTORE_COLLECTION=email_delivery_idempotency" \
+  --set-secrets="EMAIL_USER=parking-email-sender:latest,EMAIL_PASSWORD=parking-email-password:latest" \
+  --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,ENABLE_FIRESTORE=false,FIRESTORE_COLLECTION=email_delivery_idempotency,DIAGNOSTIC_TOKEN=epark-diag-secure-2026" \
   --memory=256Mi \
   --timeout=60s \
   --min-instances=0 \
