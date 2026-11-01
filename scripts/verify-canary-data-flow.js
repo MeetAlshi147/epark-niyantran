@@ -173,13 +173,19 @@ async function run() {
     
     let dbOtpRecord = null;
     if (pgClient) {
-      const dbRes = await pgClient.query('SELECT otp_id, destination, otp_type, verified, attempts_count, expires_at FROM otp_verifications WHERE destination = $1 ORDER BY created_at DESC LIMIT 1', [TEST_PHONE.replace(/[^0-9]/g, '')]);
+      const digitsOnly = TEST_PHONE.replace(/[^0-9]/g, '');
+      const e164Candidate1 = `+${digitsOnly}`;
+      const e164Candidate2 = `+91${digitsOnly.slice(-10)}`;
+      const dbRes = await pgClient.query(
+        'SELECT otp_id, destination, otp_type, verified, attempts_count, expires_at FROM otp_verifications WHERE destination IN ($1, $2, $3, $4) ORDER BY created_at DESC LIMIT 1',
+        [TEST_PHONE, digitsOnly, e164Candidate1, e164Candidate2]
+      );
       dbOtpRecord = dbRes.rows[0] || null;
     }
 
     recordResult('FLOW-1', 'Driver Mobile OTP Dispatch & Secure Persistence', passed && (!pgClient || dbOtpRecord !== null), {
       httpStatus: res.statusCode,
-      destination: res.data.destination,
+      destination: res.data.destination || (dbOtpRecord ? dbOtpRecord.destination : 'N/A'),
       cooldownSeconds: res.data.cooldownRemaining || 0,
       postgresTable: 'otp_verifications',
       dbRecordPresent: dbOtpRecord ? 'YES (Hashed in DB)' : (pgClient ? 'NO' : 'N/A')
@@ -430,6 +436,8 @@ async function run() {
   if (pgClient && createdSessionId) {
     console.log('--> Cleaning up synthetic test records from Neon PostgreSQL...');
     try {
+      const digitsOnly = TEST_PHONE.replace(/[^0-9]/g, '');
+      await pgClient.query('DELETE FROM otp_verifications WHERE destination IN ($1, $2, $3, $4)', [TEST_PHONE, digitsOnly, `+${digitsOnly}`, `+91${digitsOnly.slice(-10)}`]);
       await pgClient.query('DELETE FROM evidence WHERE session_id = $1', [createdSessionId]);
       await pgClient.query('DELETE FROM payments WHERE session_id = $1', [createdSessionId]);
       await pgClient.query('DELETE FROM notifications WHERE session_id = $1', [createdSessionId]);
@@ -437,7 +445,7 @@ async function run() {
       await pgClient.query('DELETE FROM sessions WHERE session_id = $1', [createdSessionId]);
       await pgClient.query('DELETE FROM vehicles WHERE plate = $1', [TEST_PLATE]);
       await pgClient.query('UPDATE slots SET is_occupied = 0, current_session_id = NULL, sensor_status = \'ONLINE\' WHERE slot_id = $1', [TEST_SLOT]);
-      console.log('✓ Cleaned up test session, evidence, payments, and vehicles. All 28 bays reset to vacant ONLINE state.\n');
+      console.log('✓ Cleaned up test session, OTP, evidence, payments, and vehicles. All 28 bays reset to vacant ONLINE state.\n');
     } catch (cleanErr) {
       console.warn(`⚠️ Notice during test cleanup: ${cleanErr.message}`);
     }
