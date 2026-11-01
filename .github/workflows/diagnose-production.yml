@@ -30,70 +30,50 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
-      - name: Inspect Cloud Run Services & Revisions
+      - name: Test Pub/Sub Specific Topics & Subscriptions
         run: |
           echo "================================================================="
-          echo "1. Cloud Run: send-parking-entry-email Configuration"
+          echo "1. Testing Topic: parking-email-notifications"
           echo "================================================================="
-          gcloud run services describe send-parking-entry-email \
-            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
-            --format="yaml(status.url,status.traffic,spec.template.spec.serviceAccountName,spec.template.spec.containers[0].image,spec.template.spec.containers[0].env,spec.template.spec.containers[0].resources)" || true
-          
-          echo "================================================================="
-          echo "2. Active Revision: send-parking-entry-email-00014-5bs"
-          echo "================================================================="
-          gcloud run revisions describe send-parking-entry-email-00014-5bs \
-            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
-            --format="yaml(metadata.name,spec.serviceAccountName,spec.containers[0].image,spec.containers[0].env)" || true
+          gcloud pubsub topics describe parking-email-notifications || echo "parking-email-notifications describe failed"
 
           echo "================================================================="
-          echo "3. Cloud Run Service IAM Policy (Who can invoke)"
+          echo "2. Testing Topic: vehicle-registration-events"
           echo "================================================================="
-          gcloud run services get-iam-policy send-parking-entry-email \
-            --region="${{ vars.GCP_REGION || 'asia-south1' }}" || true
+          gcloud pubsub topics describe vehicle-registration-events || echo "vehicle-registration-events describe failed"
 
-      - name: Inspect Secret Manager Configurations
-        run: |
           echo "================================================================="
-          echo "4. Secret Manager Secrets & Versions"
+          echo "3. Testing Known/Suspected Subscriptions"
           echo "================================================================="
-          gcloud secrets list --format="table(name,replication.automatic,createTime)" || true
-          
-          for s in parking-email-sender parking-email-password parking-email-diagnostic-token; do
-            echo "--- Secret: $s ---"
-            gcloud secrets versions list "$s" --format="table(name,state,createTime,destroyTime)" 2>/dev/null || echo "Secret $s not found"
+          for sub in vehicle-registration-bq-sub parking-email-notifications-sub parking-email-sub send-parking-entry-email send-parking-entry-email-sub vehicle-registration-email-sub; do
+            echo "--- Testing Sub: $sub ---"
+            gcloud pubsub subscriptions describe "$sub" || echo "Subscription $sub not found or inaccessible"
           done
 
-      - name: Inspect Pub/Sub Topics & Subscriptions
+      - name: Test Cloud Run Proxy & Internal Diagnostics
         run: |
           echo "================================================================="
-          echo "5. Pub/Sub Topics"
+          echo "4. Starting Cloud Run Services Proxy..."
           echo "================================================================="
-          gcloud pubsub topics list || true
+          gcloud run services proxy send-parking-entry-email \
+            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --port=8088 &
+          PROXY_PID=$!
+          sleep 5
 
-          echo "================================================================="
-          echo "6. Pub/Sub Subscriptions"
-          echo "================================================================="
-          gcloud pubsub subscriptions list || true
+          echo "--> [4a] Testing Health Probe via Proxy..."
+          curl -s -i http://localhost:8088/health || echo "Proxy health check failed"
+          echo ""
 
-          for sub in $(gcloud pubsub subscriptions list --format="value(name)" 2>/dev/null || true); do
-            echo "--- Subscription: $sub ---"
-            gcloud pubsub subscriptions describe "$sub" \
-              --format="yaml(name,topic,pushConfig,ackDeadlineSeconds,retryPolicy,deadLetterPolicy)" || true
-          done
+          echo "--> [4b] Testing Protected Diagnostic via Proxy (test_auth=false)..."
+          curl -s -H "X-Diagnostic-Token: epark-diag-secure-2026" \
+            "http://localhost:8088/diagnostic?test_auth=false" | jq . || true
+          echo ""
 
-      - name: Inspect Cloud Logging (Recent Events)
-        run: |
-          echo "================================================================="
-          echo "7. Recent Logs: send-parking-entry-email"
-          echo "================================================================="
-          gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="send-parking-entry-email"' \
-            --limit=50 \
-            --format="table(timestamp,severity,textPayload,jsonPayload.message)" || true
+          echo "--> [4c] Testing Protected Diagnostic via Proxy (test_auth=true - LIVE SMTP CHECK)..."
+          curl -s -H "X-Diagnostic-Token: epark-diag-secure-2026" \
+            "http://localhost:8088/diagnostic?test_auth=true" | jq . || true
+          echo ""
 
-          echo "================================================================="
-          echo "8. Recent Logs: epark-niyantran"
-          echo "================================================================="
-          gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="epark-niyantran"' \
-            --limit=30 \
-            --format="table(timestamp,severity,textPayload,jsonPayload.message)" || true
+          kill $PROXY_PID 2>/dev/null || true
