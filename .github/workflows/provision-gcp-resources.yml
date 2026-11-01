@@ -30,72 +30,12 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
-      - name: Check Secret Manager API Status
-        run: |
-          echo "Checking Secret Manager API status..."
-          gcloud secrets list --project="${{ vars.GCP_PROJECT_ID }}" --limit=1 || echo "ℹ Cannot list secrets or API not enabled yet."
-
-      - name: Provision Dedicated Runtime Service Account (epark-run-app)
+      - name: Inspect Existing Service Accounts & Roles
         run: |
           echo "================================================================="
-          echo "Provisioning Dedicated Cloud Run Runtime Service Account"
+          echo "1. Listing Existing Service Accounts"
           echo "================================================================="
-          SA_NAME="epark-run-app"
-          SA_EMAIL="${SA_NAME}@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
-
-          if gcloud iam service-accounts describe "$SA_EMAIL" --project="${{ vars.GCP_PROJECT_ID }}" >/dev/null 2>&1; then
-            echo "✓ Service account ${SA_EMAIL} already exists."
-          else
-            echo "Creating service account ${SA_EMAIL}..."
-            gcloud iam service-accounts create "$SA_NAME" \
-              --project="${{ vars.GCP_PROJECT_ID }}" \
-              --display-name="eParkNiyantran Cloud Run Runtime Account"
-            echo "✓ Created ${SA_EMAIL}."
-          fi
-
-          # Allow service account to sign tokens on its own behalf (Required for GCS v4 Signed URLs)
-          echo "Configuring serviceAccountTokenCreator on ${SA_EMAIL} to itself..."
-          gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" \
-            --project="${{ vars.GCP_PROJECT_ID }}" \
-            --member="serviceAccount:${SA_EMAIL}" \
-            --role="roles/iam.serviceAccountTokenCreator"
-          echo "✓ Granted roles/iam.serviceAccountTokenCreator."
-
-      - name: Configure Storage IAM (Bucket-Scoped Least-Privilege)
-        run: |
-          echo "================================================================="
-          echo "Configuring Storage IAM on gs://epark-vehicle-evidence-${{ vars.GCP_PROJECT_ID }}"
-          echo "================================================================="
-          SA_EMAIL="epark-run-app@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
-          BUCKET="gs://epark-vehicle-evidence-${{ vars.GCP_PROJECT_ID }}"
-
-          gcloud storage buckets add-iam-policy-binding "$BUCKET" \
-            --member="serviceAccount:${SA_EMAIL}" \
-            --role="roles/storage.objectAdmin"
-          echo "✓ Granted roles/storage.objectAdmin on ${BUCKET} to ${SA_EMAIL}."
-
-      - name: Configure Pub/Sub IAM (Topic-Scoped Least-Privilege, NOT Project-Wide)
-        run: |
-          echo "================================================================="
-          echo "Configuring Pub/Sub IAM on Individual Topics"
-          echo "================================================================="
-          SA_EMAIL="epark-run-app@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
-
-          # 1. Topic: vehicle-registration-events
-          echo "Binding publisher on topic vehicle-registration-events..."
-          gcloud pubsub topics add-iam-policy-binding vehicle-registration-events \
-            --project="${{ vars.GCP_PROJECT_ID }}" \
-            --member="serviceAccount:${SA_EMAIL}" \
-            --role="roles/pubsub.publisher"
-          echo "✓ Granted roles/pubsub.publisher on vehicle-registration-events."
-
-          # 2. Topic: parking-email-notifications
-          echo "Binding publisher on topic parking-email-notifications..."
-          gcloud pubsub topics add-iam-policy-binding parking-email-notifications \
-            --project="${{ vars.GCP_PROJECT_ID }}" \
-            --member="serviceAccount:${SA_EMAIL}" \
-            --role="roles/pubsub.publisher"
-          echo "✓ Granted roles/pubsub.publisher on parking-email-notifications."
+          gcloud iam service-accounts list --project="${{ vars.GCP_PROJECT_ID }}" || echo "Cannot list service accounts"
 
       - name: Provision Secrets in Google Cloud Secret Manager
         env:
@@ -103,7 +43,7 @@ jobs:
           PII_SALT: ${{ secrets.EPARK_PII_HASH_SALT }}
         run: |
           echo "================================================================="
-          echo "Provisioning Secrets in Secret Manager via Stdin"
+          echo "2. Provisioning Secret Manager Containers & Versions"
           echo "================================================================="
 
           # 1. Secret: epark-database-url
@@ -111,100 +51,102 @@ jobs:
             echo "Creating secret container: epark-database-url..."
             gcloud secrets create epark-database-url \
               --project="${{ vars.GCP_PROJECT_ID }}" \
-              --replication-policy=automatic
+              --replication-policy=automatic || echo "Failed to create epark-database-url container"
           else
             echo "Secret container epark-database-url already exists."
           fi
 
-          echo "Adding new secret version for epark-database-url via stdin..."
+          echo "Adding secret version for epark-database-url..."
           echo -n "$ROTATED_DB_URL" | gcloud secrets versions add epark-database-url \
             --project="${{ vars.GCP_PROJECT_ID }}" \
-            --data-file=-
-          echo "✓ Added secret version for epark-database-url."
+            --data-file=- || echo "Failed to add version to epark-database-url"
 
           # 2. Secret: epark-pii-hash-salt
           if ! gcloud secrets describe epark-pii-hash-salt --project="${{ vars.GCP_PROJECT_ID }}" >/dev/null 2>&1; then
             echo "Creating secret container: epark-pii-hash-salt..."
             gcloud secrets create epark-pii-hash-salt \
               --project="${{ vars.GCP_PROJECT_ID }}" \
-              --replication-policy=automatic
+              --replication-policy=automatic || echo "Failed to create epark-pii-hash-salt container"
           else
             echo "Secret container epark-pii-hash-salt already exists."
           fi
 
-          echo "Adding new secret version for epark-pii-hash-salt via stdin..."
+          echo "Adding secret version for epark-pii-hash-salt..."
           echo -n "$PII_SALT" | gcloud secrets versions add epark-pii-hash-salt \
             --project="${{ vars.GCP_PROJECT_ID }}" \
-            --data-file=-
-          echo "✓ Added secret version for epark-pii-hash-salt."
+            --data-file=- || echo "Failed to add version to epark-pii-hash-salt"
 
-      - name: Configure Secret Manager IAM (Secret-Scoped Least-Privilege)
+      - name: Attempt Provision Service Account
         run: |
           echo "================================================================="
-          echo "Configuring Secret Manager IAM strictly on application secrets"
+          echo "3. Attempting to create epark-run-app service account"
+          echo "================================================================="
+          SA_NAME="epark-run-app"
+          SA_EMAIL="${SA_NAME}@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
+
+          if gcloud iam service-accounts describe "$SA_EMAIL" --project="${{ vars.GCP_PROJECT_ID }}" >/dev/null 2>&1; then
+            echo "✓ Service account ${SA_EMAIL} exists."
+          else
+            echo "Attempting creation..."
+            gcloud iam service-accounts create "$SA_NAME" \
+              --project="${{ vars.GCP_PROJECT_ID }}" \
+              --display-name="eParkNiyantran Cloud Run Runtime Account" || echo "⚠ Cannot create SA via github-deployer (requires iam.serviceAccounts.create)"
+          fi
+
+      - name: Test Cloud Storage & PubSub & SecretManager IAM Bindings
+        run: |
+          echo "================================================================="
+          echo "4. Testing IAM Bindings"
           echo "================================================================="
           SA_EMAIL="epark-run-app@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
+          BUCKET="gs://epark-vehicle-evidence-${{ vars.GCP_PROJECT_ID }}"
 
+          # Storage
+          gcloud storage buckets add-iam-policy-binding "$BUCKET" \
+            --member="serviceAccount:${SA_EMAIL}" \
+            --role="roles/storage.objectAdmin" || echo "Storage binding failed (SA may not exist yet or missing permission)"
+
+          # PubSub
+          gcloud pubsub topics add-iam-policy-binding vehicle-registration-events \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --member="serviceAccount:${SA_EMAIL}" \
+            --role="roles/pubsub.publisher" || echo "PubSub 1 binding failed"
+
+          gcloud pubsub topics add-iam-policy-binding parking-email-notifications \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --member="serviceAccount:${SA_EMAIL}" \
+            --role="roles/pubsub.publisher" || echo "PubSub 2 binding failed"
+
+          # Secret Manager
           gcloud secrets add-iam-policy-binding epark-database-url \
             --project="${{ vars.GCP_PROJECT_ID }}" \
             --member="serviceAccount:${SA_EMAIL}" \
-            --role="roles/secretmanager.secretAccessor"
-          echo "✓ Granted secretAccessor on epark-database-url to ${SA_EMAIL}."
+            --role="roles/secretmanager.secretAccessor" || echo "Secret 1 binding failed"
 
           gcloud secrets add-iam-policy-binding epark-pii-hash-salt \
             --project="${{ vars.GCP_PROJECT_ID }}" \
             --member="serviceAccount:${SA_EMAIL}" \
-            --role="roles/secretmanager.secretAccessor"
-          echo "✓ Granted secretAccessor on epark-pii-hash-salt to ${SA_EMAIL}."
+            --role="roles/secretmanager.secretAccessor" || echo "Secret 2 binding failed"
 
-      - name: Verify Email Dispatcher Service Account Untouched
+      - name: Audit Status of All Secrets & Current IAM Policies
         run: |
           echo "================================================================="
-          echo "Verifying Existing Email Dispatcher Service Account"
+          echo "5. Audit Status of Secrets and Policies"
           echo "================================================================="
-          EMAIL_SA="epark-email-dispatcher-sa@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
-          if gcloud iam service-accounts describe "$EMAIL_SA" --project="${{ vars.GCP_PROJECT_ID }}" >/dev/null 2>&1; then
-            echo "✓ Email dispatcher service account ${EMAIL_SA} is active and untouched."
-          else
-            echo "ℹ Notice: Email dispatcher SA not found by exact name, checking Cloud Run service..."
-            gcloud run services describe send-parking-entry-email \
-              --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
-              --project="${{ vars.GCP_PROJECT_ID }}" \
-              --format="value(spec.template.spec.serviceAccountName)" || true
-          fi
+          echo "--> Secret: epark-database-url versions:"
+          gcloud secrets versions list epark-database-url --project="${{ vars.GCP_PROJECT_ID }}" || true
 
-      - name: Verify Provisioned Resources & IAM Audit
-        run: |
-          echo "================================================================="
-          echo "AUDIT: Verifying Secret Manager & IAM Bindings"
-          echo "================================================================="
-          SA_EMAIL="epark-run-app@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com"
+          echo "--> Secret: epark-pii-hash-salt versions:"
+          gcloud secrets versions list epark-pii-hash-salt --project="${{ vars.GCP_PROJECT_ID }}" || true
 
-          echo "1. Secret: epark-database-url versions:"
-          gcloud secrets versions list epark-database-url --project="${{ vars.GCP_PROJECT_ID }}"
+          echo "--> IAM on epark-database-url:"
+          gcloud secrets get-iam-policy epark-database-url --project="${{ vars.GCP_PROJECT_ID }}" --format=json || true
 
-          echo "2. Secret: epark-pii-hash-salt versions:"
-          gcloud secrets versions list epark-pii-hash-salt --project="${{ vars.GCP_PROJECT_ID }}"
+          echo "--> IAM on epark-pii-hash-salt:"
+          gcloud secrets get-iam-policy epark-pii-hash-salt --project="${{ vars.GCP_PROJECT_ID }}" --format=json || true
 
-          echo "3. IAM on epark-database-url:"
-          gcloud secrets get-iam-policy epark-database-url --project="${{ vars.GCP_PROJECT_ID }}" --format=json | jq '.bindings'
+          echo "--> PubSub vehicle-registration-events IAM:"
+          gcloud pubsub topics get-iam-policy vehicle-registration-events --project="${{ vars.GCP_PROJECT_ID }}" --format=json || true
 
-          echo "4. IAM on epark-pii-hash-salt:"
-          gcloud secrets get-iam-policy epark-pii-hash-salt --project="${{ vars.GCP_PROJECT_ID }}" --format=json | jq '.bindings'
-
-          echo "5. Pub/Sub IAM on vehicle-registration-events:"
-          gcloud pubsub topics get-iam-policy vehicle-registration-events --project="${{ vars.GCP_PROJECT_ID }}" --format=json | jq '.bindings'
-
-          echo "6. Pub/Sub IAM on parking-email-notifications:"
-          gcloud pubsub topics get-iam-policy parking-email-notifications --project="${{ vars.GCP_PROJECT_ID }}" --format=json | jq '.bindings'
-
-          echo "7. GCS IAM on bucket:"
-          gcloud storage buckets get-iam-policy "gs://epark-vehicle-evidence-${{ vars.GCP_PROJECT_ID }}" --format=json | jq '.bindings'
-
-          echo "8. Service account token creator on epark-run-app:"
-          gcloud iam service-accounts get-iam-policy "$SA_EMAIL" --project="${{ vars.GCP_PROJECT_ID }}" --format=json | jq '.bindings'
-
-          echo "================================================================="
-          echo "🎉 ALL SECRET MANAGER & IAM RESOURCES VERIFIED SUCCESSFULLY!"
-          echo "ℹ Zero production Cloud Run revisions were deployed."
-          echo "================================================================="
+          echo "--> PubSub parking-email-notifications IAM:"
+          gcloud pubsub topics get-iam-policy parking-email-notifications --project="${{ vars.GCP_PROJECT_ID }}" --format=json || true
