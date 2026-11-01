@@ -947,6 +947,11 @@ def store_booking_evidence_in_bucket(session_data, recipient_email, raw_payload=
         except Exception as gcs_err:
             logger.warning(f"Could not upload evidence to GCS ({gcs_err}). Recording local buffer fallback.")
             uploaded_uris.append(f"local://{path_session_record}")
+            uploaded_uris.append(f"local://{path_backup_latest}")
+            uploaded_uris.append(f"local://{path_backup_session}")
+            uploaded_uris.append(f"local://{path_report_receipt}")
+            uploaded_uris.append(f"local://{path_report_latest}")
+            uploaded_uris.append(f"local://{path_vehicle_latest}")
     else:
         logger.info(f"[Storage Simulation] Saved booking evidence & backups for [{session_id}] to [{bucket_name}] (Local mode).")
         uploaded_uris.append(f"local://{path_session_record}")

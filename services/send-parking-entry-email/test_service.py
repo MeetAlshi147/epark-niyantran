@@ -50,9 +50,11 @@ class TestEmailService(unittest.TestCase):
     def setUp(self):
         state_store.clear()
         state_store.reset_cooldown()
+        os.environ["ENABLE_GCS_STORAGE"] = "false"
 
     def tearDown(self):
         state_store.reset_cooldown()
+        os.environ.pop("ENABLE_GCS_STORAGE", None)
 
     # --------------------------------------------------------------------------
     # 1. Credential Sanitization Tests
