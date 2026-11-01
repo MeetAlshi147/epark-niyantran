@@ -179,7 +179,7 @@ async function getEvidenceReadUrl(bucketName, objectPath) {
 /**
  * Stream evidence or backup object directly from GCS or local disk
  */
-async function streamEvidenceObject(objectPath, res) {
+async function streamEvidenceObject(objectPath, res, reqMethod = 'GET') {
   const bucketName = process.env.GCS_BUCKET_NAME;
   const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
 
@@ -213,6 +213,12 @@ async function streamEvidenceObject(objectPath, res) {
           'Content-Type': mime,
           'Cache-Control': 'private, max-age=300'
         });
+
+        if (reqMethod === 'HEAD') {
+          res.end();
+          return { success: true };
+        }
+
         file.createReadStream().pipe(res);
         return { success: true };
       }
@@ -241,6 +247,12 @@ async function streamEvidenceObject(objectPath, res) {
   const ext = path.extname(resolvedTarget).toLowerCase();
   const mime = ext === '.png' ? 'image/png' : (ext === '.webp' ? 'image/webp' : (ext === '.json' ? 'application/json' : 'image/jpeg'));
   res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'private, max-age=300' });
+
+  if (reqMethod === 'HEAD') {
+    res.end();
+    return { success: true };
+  }
+
   fs.createReadStream(resolvedTarget).pipe(res);
   return { success: true };
 }

@@ -466,14 +466,14 @@ const server = http.createServer(async (req, res) => {
     // ----------------------------------------------------
     // API: Evidence & Backup Viewer (GCS + Local fallback)
     // ----------------------------------------------------
-    if (pathname === '/api/evidence/view' && method === 'GET') {
+    if (pathname === '/api/evidence/view' && (method === 'GET' || method === 'HEAD')) {
       const parsedUrl = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
       const relativePath = parsedUrl.searchParams.get('path');
       if (!relativePath) {
         return sendJson(res, 400, { success: false, error: 'Missing evidence path' });
       }
 
-      const streamResult = await streamEvidenceObject(relativePath, res);
+      const streamResult = await streamEvidenceObject(relativePath, res, method);
       if (!streamResult.success) {
         return sendJson(res, streamResult.status, { success: false, error: streamResult.error });
       }
