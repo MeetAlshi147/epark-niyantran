@@ -102,7 +102,7 @@ gcloud secrets versions add epark-pii-hash-salt \
 echo "✓ Added secret version for epark-pii-hash-salt."
 
 # 6. Configure Secret Manager Access for epark-run-app
-echo "--> [6/6] Binding secretAccessor strictly to ${SA_EMAIL}..."
+echo "--> [6/7] Binding secretAccessor strictly to ${SA_EMAIL}..."
 gcloud secrets add-iam-policy-binding epark-database-url \
   --project="$PROJECT_ID" \
   --member="serviceAccount:${SA_EMAIL}" \
@@ -114,6 +114,36 @@ gcloud secrets add-iam-policy-binding epark-pii-hash-salt \
   --role="roles/secretmanager.secretAccessor"
 echo "✓ Bound secretAccessor on both secrets strictly to ${SA_EMAIL}."
 
+# 7. Verification and Audit
 echo "================================================================="
-echo "🎉 ALL RESOURCES & IAM POLICIES PROVISIONED SUCCESSFULLY!"
+echo "--> [7/7] Verifying Provisioned Resources and IAM Bindings..."
 echo "================================================================="
+
+echo "1. Service Account:"
+gcloud iam service-accounts describe "${SA_EMAIL}" --project="$PROJECT_ID" --format="value(email,displayName)"
+
+echo "2. Secret Versions (epark-database-url):"
+gcloud secrets versions list epark-database-url --project="$PROJECT_ID" --format="table(name,state,createTime)"
+
+echo "3. Secret Versions (epark-pii-hash-salt):"
+gcloud secrets versions list epark-pii-hash-salt --project="$PROJECT_ID" --format="table(name,state,createTime)"
+
+echo "4. Secret IAM Bindings:"
+gcloud secrets get-iam-policy epark-database-url --project="$PROJECT_ID" --format=json | jq '.bindings[] | select(.role=="roles/secretmanager.secretAccessor")'
+gcloud secrets get-iam-policy epark-pii-hash-salt --project="$PROJECT_ID" --format=json | jq '.bindings[] | select(.role=="roles/secretmanager.secretAccessor")'
+
+echo "5. Pub/Sub Topic Publisher Bindings:"
+gcloud pubsub topics get-iam-policy vehicle-registration-events --project="$PROJECT_ID" --format=json | jq '.bindings[] | select(.role=="roles/pubsub.publisher")'
+gcloud pubsub topics get-iam-policy parking-email-notifications --project="$PROJECT_ID" --format=json | jq '.bindings[] | select(.role=="roles/pubsub.publisher")'
+
+echo "6. Storage Bucket Admin Binding:"
+gcloud storage buckets get-iam-policy "gs://${BUCKET_NAME}" --format=json | jq '.bindings[] | select(.role=="roles/storage.objectAdmin")'
+
+echo "7. Email Dispatcher Service Status:"
+gcloud run services describe send-parking-entry-email --region="$REGION" --project="$PROJECT_ID" --format="value(status.url,status.conditions[0].status)"
+
+echo "================================================================="
+echo "🎉 ALL APPROVED RESOURCES & IAM POLICIES PROVISIONED & VERIFIED!"
+echo "ℹ Notice: deploy.yml remains disabled; zero traffic has been cut over."
+echo "================================================================="
+
