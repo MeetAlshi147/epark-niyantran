@@ -177,6 +177,75 @@ async function getEvidenceReadUrl(bucketName, objectPath) {
 }
 
 /**
+ * Stream evidence or backup object directly from GCS or local disk
+ */
+async function streamEvidenceObject(objectPath, res) {
+  const bucketName = process.env.GCS_BUCKET_NAME;
+  const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
+
+  const normalizedPath = String(objectPath || '').replace(/^\/+/, '');
+  const isAllowedPath = normalizedPath.startsWith('vehicle-evidence/') ||
+                        normalizedPath.startsWith('backups/') ||
+                        normalizedPath.startsWith('reports/') ||
+                        normalizedPath.startsWith('vehicle-images/') ||
+                        normalizedPath.startsWith('data/evidence/');
+
+  if (!isAllowedPath) {
+    return { success: false, status: 403, error: 'Access denied: Unauthorized evidence path' };
+  }
+
+  // 1. Try streaming from GCS if configured and SDK available
+  if (bucketName && StorageClient && process.env.NODE_ENV !== 'test') {
+    try {
+      const storage = new StorageClient({ projectId });
+      const bucket = storage.bucket(bucketName);
+      const file = bucket.file(normalizedPath);
+      const [exists] = await file.exists();
+      if (exists) {
+        const ext = path.extname(normalizedPath).toLowerCase();
+        const mime = ext === '.png' ? 'image/png' :
+                     ext === '.webp' ? 'image/webp' :
+                     ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' :
+                     ext === '.json' ? 'application/json' :
+                     ext === '.html' ? 'text/html' : 'application/octet-stream';
+
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Cache-Control': 'private, max-age=300'
+        });
+        file.createReadStream().pipe(res);
+        return { success: true };
+      }
+    } catch (gcsErr) {
+      logger.warn(`Could not stream from GCS: ${gcsErr.message}`);
+    }
+  }
+
+  // 2. Fall back to local file storage
+  const safeDataDir = path.resolve(path.join(__dirname, 'data', 'evidence'));
+  let resolvedTarget = path.resolve(path.join(__dirname, normalizedPath));
+
+  if (!resolvedTarget.startsWith(safeDataDir) && !resolvedTarget.startsWith(path.resolve(path.join(__dirname, 'data')))) {
+    const localTarget = path.resolve(path.join(__dirname, 'data', normalizedPath));
+    if (localTarget.startsWith(safeDataDir) || localTarget.startsWith(path.resolve(path.join(__dirname, 'data')))) {
+      resolvedTarget = localTarget;
+    } else {
+      return { success: false, status: 403, error: 'Access denied: Path containment error' };
+    }
+  }
+
+  if (!fs.existsSync(resolvedTarget)) {
+    return { success: false, status: 404, error: 'Evidence file not found' };
+  }
+
+  const ext = path.extname(resolvedTarget).toLowerCase();
+  const mime = ext === '.png' ? 'image/png' : (ext === '.webp' ? 'image/webp' : (ext === '.json' ? 'application/json' : 'image/jpeg'));
+  res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'private, max-age=300' });
+  fs.createReadStream(resolvedTarget).pipe(res);
+  return { success: true };
+}
+
+/**
  * Delete evidence object from GCS to prevent abandoned orphaned objects if registration fails
  */
 async function deleteEvidenceObject(bucketName, objectPath) {
@@ -200,6 +269,7 @@ module.exports = {
   validateImagePayload,
   uploadVehicleEvidence,
   getEvidenceReadUrl,
+  streamEvidenceObject,
   deleteEvidenceObject,
   MAX_IMAGE_SIZE_BYTES,
   ALLOWED_MIME_TYPES

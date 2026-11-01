@@ -49,6 +49,7 @@ const {
   validateImagePayload,
   uploadVehicleEvidence,
   getEvidenceReadUrl,
+  streamEvidenceObject,
   deleteEvidenceObject
 } = require('./storage');
 const {
@@ -463,7 +464,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ----------------------------------------------------
-    // API: Evidence Viewer
+    // API: Evidence & Backup Viewer (GCS + Local fallback)
     // ----------------------------------------------------
     if (pathname === '/api/evidence/view' && method === 'GET') {
       const parsedUrl = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
@@ -472,22 +473,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { success: false, error: 'Missing evidence path' });
       }
 
-      // Safe containment check
-      const safeDataDir = path.resolve(path.join(__dirname, 'data', 'evidence'));
-      const resolvedTarget = path.resolve(path.join(__dirname, relativePath));
-
-      if (!resolvedTarget.startsWith(safeDataDir) && !resolvedTarget.startsWith(path.resolve(path.join(__dirname, 'data')))) {
-        return sendJson(res, 403, { success: false, error: 'Access denied: Path traversal blocked' });
+      const streamResult = await streamEvidenceObject(relativePath, res);
+      if (!streamResult.success) {
+        return sendJson(res, streamResult.status, { success: false, error: streamResult.error });
       }
-
-      if (!fs.existsSync(resolvedTarget)) {
-        return sendJson(res, 404, { success: false, error: 'Evidence file not found' });
-      }
-
-      const ext = path.extname(resolvedTarget).toLowerCase();
-      const mime = ext === '.png' ? 'image/png' : (ext === '.webp' ? 'image/webp' : 'image/jpeg');
-      res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'private, max-age=300' });
-      fs.createReadStream(resolvedTarget).pipe(res);
       return;
     }
 
