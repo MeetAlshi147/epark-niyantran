@@ -51,3 +51,10 @@ jobs:
           OPERATION_MODE: ${{ github.event.inputs.operation_mode || 'read-only' }}
         run: |
           node scripts/verify-neon-connection.js
+
+      - name: Execute Canary PostgreSQL Data-Flow Verification
+        env:
+          DATABASE_URL: ${{ github.event.inputs.credential_role == 'epark_app' && (secrets.EPARK_APP_DATABASE_URL || secrets.DATABASE_URL) || secrets.DATABASE_URL }}
+          CANARY_URL: https://canary---epark-niyantran-iywg7jkdqa-el.a.run.app
+        run: |
+          node scripts/verify-canary-data-flow.js
