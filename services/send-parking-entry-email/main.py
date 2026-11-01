@@ -110,6 +110,27 @@ def mask_email(email_str):
     return f"{masked_name}@{domain}"
 
 
+def sanitize_recipient_email(raw_email):
+    """
+    Validates and normalizes recipient email.
+    Rejects masked/anonymized strings (e.g. containing bullets or asterisks)
+    to ensure only genuine customer emails are used.
+    """
+    if not raw_email or not isinstance(raw_email, str):
+        return None
+    cleaned = raw_email.strip().lower()
+    if "•" in cleaned or "*" in cleaned:
+        return None
+    if "@" not in cleaned:
+        return None
+    parts = cleaned.split("@")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None
+    if "." not in parts[1] or parts[1].startswith(".") or parts[1].endswith("."):
+        return None
+    return cleaned
+
+
 # ==============================================================================
 # Distributed Persistent Idempotency & Cooldown Manager (Firestore + Fallback)
 # ==============================================================================
@@ -577,6 +598,7 @@ def render_email_content(details):
     bay = details.get("bay", "N/A")
     zone = details.get("zone", "General Zone")
     make_model = details.get("make_model", "Standard Vehicle")
+    customer_name = details.get("customer_name") or details.get("driver_name") or "Valued Customer"
     raw_time = details.get("entry_time", datetime.now(timezone.utc).isoformat())
 
     try:
@@ -591,6 +613,11 @@ def render_email_content(details):
 eParkNiyantran Smart Parking System
 VEHICLE ENTRY CONFIRMATION RECEIPT
 
+Dear {customer_name},
+
+Your vehicle entry has been successfully logged. Below are your parking details and digital receipt:
+
+Customer / Driver: {customer_name}
 Session ID: {session_id}
 Vehicle Registration: {plate}
 Make / Model: {make_model}
@@ -623,6 +650,7 @@ Thank you for using eParkNiyantran!
     .header h1 {{ margin: 0; font-size: 20px; color: #ffffff; letter-spacing: -0.5px; font-weight: 700; }}
     .header p {{ margin: 6px 0 0; font-size: 13px; color: #93c5fd; }}
     .content {{ padding: 24px; }}
+    .greeting {{ margin: 0 0 16px; font-size: 15px; color: #cbd5e1; }}
     .badge-box {{ display: flex; justify-content: space-between; align-items: center; background: #0f172a; border-radius: 8px; padding: 12px 16px; margin-bottom: 20px; border: 1px solid #334155; }}
     .plate-badge {{ font-family: monospace; font-size: 18px; font-weight: bold; color: #38bdf8; }}
     .slot-badge {{ font-size: 14px; font-weight: 600; color: #4ade80; }}
@@ -642,11 +670,16 @@ Thank you for using eParkNiyantran!
       <p>Vehicle Entry Confirmation &amp; Parking Receipt</p>
     </div>
     <div class="content">
+      <div class="greeting">Dear <strong>{customer_name}</strong>,</div>
       <div class="badge-box">
         <span class="plate-badge">{plate}</span>
         <span class="slot-badge">Bay: {bay}</span>
       </div>
       <table class="info-table">
+        <tr>
+          <td class="info-label">Customer / Driver</td>
+          <td class="info-value"><strong>{customer_name}</strong></td>
+        </tr>
         <tr>
           <td class="info-label">Parking Session ID</td>
           <td class="info-value"><code>{session_id}</code></td>
@@ -836,10 +869,17 @@ def hello_pubsub(request):
         or raw_payload_data.get("registrationId")
     )
     recipient_email = (
-        raw_payload_data.get("driver_email")
-        or raw_payload_data.get("driverEmail")
-        or raw_payload_data.get("email")
-        or raw_payload_data.get("recipient_email")
+        sanitize_recipient_email(raw_payload_data.get("email"))
+        or sanitize_recipient_email(raw_payload_data.get("driver_email"))
+        or sanitize_recipient_email(raw_payload_data.get("driverEmail"))
+        or sanitize_recipient_email(raw_payload_data.get("recipient_email"))
+    )
+    customer_name = (
+        raw_payload_data.get("customer_name")
+        or raw_payload_data.get("customerName")
+        or raw_payload_data.get("owner_name")
+        or raw_payload_data.get("driver_name")
+        or "Valued Customer"
     )
     plate = (
         raw_payload_data.get("plate_number")
@@ -876,8 +916,9 @@ def hello_pubsub(request):
         logger.warning("Received registration event without session_id. Non-retryable.")
         return ("Missing session_id (Non-retryable)", 200)
 
-    if not recipient_email or "@" not in recipient_email:
-        logger.info(f"Session {session_id}: Driver did not provide valid email. Acknowledging as non-retryable.")
+    if not recipient_email:
+        raw_candidate = raw_payload_data.get("email") or raw_payload_data.get("driver_email") or raw_payload_data.get("driverEmail")
+        logger.info(f"Session {session_id}: Driver did not provide valid unmasked email ({raw_candidate}). Acknowledging as non-retryable.")
         return ("No valid recipient email provided (Non-retryable)", 200)
 
     # --------------------------------------------------------------------------
@@ -913,7 +954,8 @@ def hello_pubsub(request):
         "bay": bay,
         "zone": zone,
         "make_model": make_model,
-        "entry_time": entry_time
+        "entry_time": entry_time,
+        "customer_name": customer_name
     }
 
     # --------------------------------------------------------------------------

@@ -113,6 +113,7 @@ jobs:
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026
             ENABLE_PUBSUB=true
             PUBSUB_TOPIC_REGISTRATION=vehicle-registration-events
+            PUBSUB_TOPIC_NOTIFICATION=parking-email-notifications
             BIGQUERY_INGESTION_MODE=pubsub_subscription
             ENABLE_BIGQUERY=false
             BIGQUERY_DATASET=parking_operations

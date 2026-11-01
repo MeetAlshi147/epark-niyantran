@@ -19,8 +19,25 @@ try {
   logger.warn('Google Cloud Pub/Sub SDK not loaded, using in-memory transactional outbox worker');
 }
 
+function setPubSubClientForTesting(client) {
+  PubSubClient = client;
+}
+
 const REGISTRATION_TOPIC_NAME = process.env.PUBSUB_TOPIC_REGISTRATION || 'vehicle-registration-events';
-const NOTIFICATION_TOPIC_NAME = process.env.PUBSUB_TOPIC_NOTIFICATION || 'parking-notification-events';
+const NOTIFICATION_TOPIC_NAME = process.env.PUBSUB_TOPIC_NOTIFICATION || 'parking-email-notifications';
+
+/**
+ * Validates and normalizes recipient email for notification dispatch.
+ * Rejects masked/anonymized strings (e.g. containing bullets) to ensure only genuine customer emails are used.
+ */
+function sanitizeRecipientEmail(rawEmail) {
+  if (!rawEmail || typeof rawEmail !== 'string') return null;
+  const cleaned = rawEmail.trim().toLowerCase();
+  if (cleaned.includes('•') || cleaned.includes('*')) return null;
+  const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+  if (!emailRegex.test(cleaned)) return null;
+  return cleaned;
+}
 
 /**
  * Record an event into the Transactional Outbox table
@@ -112,9 +129,13 @@ async function publishOutboxEvent(eventOrId) {
   let messageId = null;
   let lastPublishError = null;
 
-  // Real Google Cloud Pub/Sub publishing with retry and exponential backoff
   const isPubSubEnabled = process.env.ENABLE_PUBSUB === 'true' || process.env.ENABLE_PUBSUB_REAL === 'true';
-  if (PubSubClient && process.env.NODE_ENV !== 'test' && isPubSubEnabled) {
+
+  // Topic 1: Standardized BigQuery Ingestion Stream (Masked PII)
+  if (rawPayload._registration_published) {
+    pubsubPublished = true;
+    messageId = rawPayload._registration_msg_id || 'ALREADY_PUBLISHED';
+  } else if (PubSubClient && (process.env.NODE_ENV !== 'test' || process.env.TEST_PUBSUB_ACTIVE === 'true') && isPubSubEnabled) {
     const maxRetries = 3;
     let attempt = 0;
 
@@ -139,12 +160,13 @@ async function publishOutboxEvent(eventOrId) {
         });
 
         pubsubPublished = true;
+        rawPayload._registration_published = true;
+        rawPayload._registration_msg_id = messageId;
         logger.info(`Event [${standardizedEvent.event_id}] published to Pub/Sub topic [${REGISTRATION_TOPIC_NAME}], messageId: ${messageId}`);
       } catch (pubsubErr) {
         lastPublishError = pubsubErr;
-        logger.warn(`Pub/Sub publish attempt ${attempt}/${maxRetries} failed: ${pubsubErr.message}`);
+        logger.warn(`Pub/Sub registration publish attempt ${attempt}/${maxRetries} failed: ${pubsubErr.message}`);
         if (attempt < maxRetries) {
-          // Exponential backoff with jitter: 200ms, 400ms...
           const backoffMs = Math.pow(2, attempt) * 100 + Math.floor(Math.random() * 50);
           await new Promise(r => setTimeout(r, backoffMs));
         }
@@ -152,21 +174,88 @@ async function publishOutboxEvent(eventOrId) {
     }
   }
 
-  // Update outbox event status in database
+  // Topic 2: Customer Notification Event Stream (Unmasked genuine customer email)
+  let notificationPubsubPublished = false;
+  let notificationMessageId = null;
+  let lastNotifError = null;
+  const rawCustomerEmail = rawPayload.driver_email || rawPayload.driverEmail || rawPayload.email || null;
+  const customerEmail = sanitizeRecipientEmail(rawCustomerEmail);
+
+  if (customerEmail) {
+    if (rawPayload._notification_published) {
+      notificationPubsubPublished = true;
+      notificationMessageId = rawPayload._notification_msg_id || 'ALREADY_PUBLISHED';
+    } else if (PubSubClient && (process.env.NODE_ENV !== 'test' || process.env.TEST_PUBSUB_ACTIVE === 'true') && isPubSubEnabled) {
+      try {
+        const pubsub = new PubSubClient({ projectId });
+        const notifTopic = pubsub.topic(NOTIFICATION_TOPIC_NAME);
+
+        const notificationPayload = {
+          session_id: standardizedEvent.registration_id || rawPayload.session_id,
+          registration_id: standardizedEvent.registration_id || rawPayload.registration_id,
+          customer_name: rawPayload.customer_name || rawPayload.owner_name || 'Valued Customer',
+          email: customerEmail,
+          plate_number: standardizedEvent.plate_number,
+          parking_slot: standardizedEvent.parking_slot,
+          parking_zone: standardizedEvent.parking_zone || 'Zone B',
+          vehicle_make_model: rawPayload.vehicle_make_model || rawPayload.make_model || 'Standard Vehicle',
+          entry_timestamp: standardizedEvent.entry_timestamp || new Date().toISOString()
+        };
+
+        const notifBuffer = Buffer.from(JSON.stringify(notificationPayload));
+        notificationMessageId = await notifTopic.publishMessage({
+          data: notifBuffer,
+          attributes: {
+            eventType: 'parking.email.confirmation',
+            sessionId: notificationPayload.session_id,
+            recipientEmail: notificationPayload.email,
+            plateNumber: notificationPayload.plate_number
+          }
+        });
+        notificationPubsubPublished = true;
+        rawPayload._notification_published = true;
+        rawPayload._notification_msg_id = notificationMessageId;
+        logger.info(`Notification event for [${notificationPayload.session_id}] published to [${NOTIFICATION_TOPIC_NAME}] for recipient [${customerEmail}], messageId: ${notificationMessageId}`);
+      } catch (notifErr) {
+        lastNotifError = notifErr;
+        logger.warn(`Failed to publish to notification topic [${NOTIFICATION_TOPIC_NAME}]: ${notifErr.message}`);
+      }
+    }
+  }
+
+  // Determine atomic outbox status across both topics
+  let finalStatus = 'PROCESSED_LOCAL';
+  let finalError = null;
+
+  if (PubSubClient && (process.env.NODE_ENV !== 'test' || process.env.TEST_PUBSUB_ACTIVE === 'true') && isPubSubEnabled) {
+    const regOk = pubsubPublished;
+    const notifOk = !customerEmail || notificationPubsubPublished;
+
+    if (regOk && notifOk) {
+      finalStatus = 'PUBLISHED';
+    } else {
+      finalStatus = 'FAILED';
+      finalError = [
+        lastPublishError ? `Registration: ${lastPublishError.message}` : null,
+        lastNotifError ? `Notification: ${lastNotifError.message}` : null
+      ].filter(Boolean).join('; ');
+    }
+  }
+
+  // Update outbox event atomically with destination progress tracking
   const now = new Date().toISOString();
   await db.run(`
     UPDATE outbox_events
-    SET status = ?, published_at = ?, retry_count = retry_count + 1, last_error = ?
+    SET status = ?, published_at = ?, retry_count = retry_count + 1, last_error = ?, payload = ?
     WHERE event_id = ?
-  `, pubsubPublished ? 'PUBLISHED' : (lastPublishError ? 'FAILED' : 'PROCESSED_LOCAL'),
-     now,
-     lastPublishError ? lastPublishError.message : null,
+  `, finalStatus,
+     (finalStatus === 'PUBLISHED' || finalStatus === 'PROCESSED_LOCAL') ? now : null,
+     finalError,
+     JSON.stringify(rawPayload),
      eventRecord.event_id
   );
 
   // BigQuery Ingestion: Select SINGLE primary path to prevent duplicate ingestion
-  // Primary Path: Pub/Sub to BigQuery subscription (managed by GCP infrastructure)
-  // Direct streaming SDK insert is ONLY invoked if explicitly configured as 'direct' mode
   let bigqueryResult = null;
   if (process.env.BIGQUERY_INGESTION_MODE === 'direct' && process.env.ENABLE_BIGQUERY === 'true') {
     try {
@@ -187,8 +276,10 @@ async function publishOutboxEvent(eventOrId) {
   // Trigger Notification Worker to process notifications for this registration event
   const notificationResult = await processNotificationEvent({
     ...standardizedEvent,
+    session_id: standardizedEvent.registration_id || rawPayload.session_id,
+    customer_name: rawPayload.customer_name || rawPayload.owner_name,
     driver_phone: rawPayload.driver_phone,
-    driver_email: rawPayload.driver_email
+    driver_email: customerEmail
   });
 
   return {
@@ -196,6 +287,8 @@ async function publishOutboxEvent(eventOrId) {
     eventId: eventRecord.event_id,
     pubsubPublished,
     pubsubMessageId: messageId,
+    notificationPubsubPublished,
+    notificationMessageId,
     bigqueryResult,
     notificationResult
   };
@@ -206,7 +299,7 @@ async function publishOutboxEvent(eventOrId) {
  * Dispatches both SMS and Email confirmations and records delivery state.
  */
 async function processNotificationEvent(eventPayload = {}) {
-  const session_id = eventPayload.session_id || eventPayload.sessionId;
+  const session_id = eventPayload.session_id || eventPayload.sessionId || eventPayload.registration_id;
   const registration_number = eventPayload.registration_number || eventPayload.vehicle_plate || eventPayload.plate || '';
   const parking_zone = eventPayload.parking_zone || eventPayload.zone || 'Zone B';
   const parking_bay = eventPayload.parking_bay || eventPayload.slot_id || eventPayload.slotId || '4W-B01';
@@ -272,7 +365,7 @@ async function processNotificationEvent(eventPayload = {}) {
 async function processPendingOutboxEvents() {
   try {
     const pendingEvents = await db.all(
-      "SELECT * FROM outbox_events WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT 20"
+      "SELECT * FROM outbox_events WHERE status = 'PENDING' OR (status = 'FAILED' AND retry_count < 5) ORDER BY created_at ASC LIMIT 20"
     );
 
     for (const evt of pendingEvents) {
@@ -297,6 +390,8 @@ module.exports = {
   processNotificationEvent,
   processPendingOutboxEvents,
   standardizeRegistrationEvent,
+  sanitizeRecipientEmail,
+  setPubSubClientForTesting,
   REGISTRATION_TOPIC_NAME,
   NOTIFICATION_TOPIC_NAME
 };

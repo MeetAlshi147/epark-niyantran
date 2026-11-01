@@ -21,6 +21,7 @@ if _SERVICE_DIR not in sys.path:
 from main import (
     sanitize_credentials,
     mask_email,
+    sanitize_recipient_email,
     authenticate_smtp_safely,
     render_email_content,
     hello_pubsub,
@@ -391,14 +392,104 @@ class TestEmailService(unittest.TestCase):
             "bay": "4W-08",
             "zone": "Zone B",
             "make_model": "Tata Nexon EV",
+            "customer_name": "Meet Alshi",
             "entry_time": "2026-11-01T12:00:00Z"
         }
         subject, text_body, html_body = render_email_content(details)
         self.assertIn("MH12AB1234", subject)
         self.assertIn("SES-HTML-TEST", text_body)
         self.assertIn("4W-08", text_body)
+        self.assertIn("Meet Alshi", text_body)
+        self.assertIn("Meet Alshi", html_body)
         self.assertIn("Tata Nexon EV", html_body)
         self.assertIn("eParkNiyantran", html_body)
+
+    # --------------------------------------------------------------------------
+    # 10. Recipient Sanitization & Strict Customer Routing Tests
+    # --------------------------------------------------------------------------
+    def test_sanitize_recipient_email_valid_and_invalid(self):
+        # Valid genuine customer emails
+        self.assertEqual(sanitize_recipient_email("rahul@gmail.com"), "rahul@gmail.com")
+        self.assertEqual(sanitize_recipient_email("customer1@gmail.com"), "customer1@gmail.com")
+        self.assertEqual(sanitize_recipient_email("MEETALSHI19@GMAIL.COM "), "meetalshi19@gmail.com")
+
+        # Masked or anonymized strings must be rejected
+        self.assertIsNone(sanitize_recipient_email("r••••l@gmail.com"))
+        self.assertIsNone(sanitize_recipient_email("c*r@test.com"))
+        self.assertIsNone(sanitize_recipient_email("m••••••••9@gmail.com"))
+
+        # Malformed or missing
+        self.assertIsNone(sanitize_recipient_email(""))
+        self.assertIsNone(sanitize_recipient_email(None))
+        self.assertIsNone(sanitize_recipient_email("invalid-not-an-email"))
+        self.assertIsNone(sanitize_recipient_email("@nodomain.com"))
+
+    def test_customer_recipient_routing_two_distinct_customers(self):
+        """
+        Guarantees that each confirmation email is strictly delivered to the customer's
+        registered email address and never falls back to the administrator email.
+        """
+        # Customer 1: Rahul Sharma (MH12AB1234 -> customer1@gmail.com)
+        payload1 = {
+            "session_id": "SES-CUST-001",
+            "customer_name": "Rahul Sharma",
+            "email": "customer1@gmail.com",
+            "plate_number": "MH12AB1234",
+            "parking_slot": "4W-01",
+            "parking_zone": "Zone B",
+            "vehicle_make_model": "Hyundai Creta"
+        }
+        b64_data1 = base64.b64encode(json.dumps(payload1).encode()).decode()
+        req1 = MockRequest(json_data={"message": {"data": b64_data1, "messageId": "MSG-CUST-1"}})
+
+        with patch("main.send_parking_email") as mock_send1:
+            body1, code1 = hello_pubsub(req1)
+            self.assertEqual(code1, 200)
+            mock_send1.assert_called_once()
+            called_recipient1, session_data1 = mock_send1.call_args[0]
+            self.assertEqual(called_recipient1, "customer1@gmail.com")
+            self.assertNotEqual(called_recipient1, "eparkniyantran@gmail.com")
+            self.assertEqual(session_data1.get("customer_name"), "Rahul Sharma")
+            self.assertEqual(session_data1.get("plate"), "MH12AB1234")
+
+        # Customer 2: Priya Patel (MH02CD5678 -> customer2@gmail.com)
+        payload2 = {
+            "session_id": "SES-CUST-002",
+            "customer_name": "Priya Patel",
+            "email": "customer2@gmail.com",
+            "plate_number": "MH02CD5678",
+            "parking_slot": "4W-02",
+            "parking_zone": "Zone B",
+            "vehicle_make_model": "Maruti Brezza"
+        }
+        b64_data2 = base64.b64encode(json.dumps(payload2).encode()).decode()
+        req2 = MockRequest(json_data={"message": {"data": b64_data2, "messageId": "MSG-CUST-2"}})
+
+        with patch("main.send_parking_email") as mock_send2:
+            body2, code2 = hello_pubsub(req2)
+            self.assertEqual(code2, 200)
+            mock_send2.assert_called_once()
+            called_recipient2, session_data2 = mock_send2.call_args[0]
+            self.assertEqual(called_recipient2, "customer2@gmail.com")
+            self.assertNotEqual(called_recipient2, "eparkniyantran@gmail.com")
+            self.assertEqual(session_data2.get("customer_name"), "Priya Patel")
+            self.assertEqual(session_data2.get("plate"), "MH02CD5678")
+
+    def test_masked_email_rejected_without_sending(self):
+        """Ensures that BigQuery-masked emails are never treated as valid recipient addresses."""
+        payload = {
+            "session_id": "SES-MASKED-001",
+            "driver_email": "r••••••••a@gmail.com",
+            "plate_number": "MH12AB1234"
+        }
+        b64_data = base64.b64encode(json.dumps(payload).encode()).decode()
+        req = MockRequest(json_data={"message": {"data": b64_data, "messageId": "MSG-MASKED"}})
+
+        with patch("main.send_parking_email") as mock_send:
+            body, code = hello_pubsub(req)
+            self.assertEqual(code, 200)
+            self.assertIn("No valid recipient email provided", body)
+            mock_send.assert_not_called()
 
 
 if __name__ == "__main__":

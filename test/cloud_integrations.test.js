@@ -15,7 +15,10 @@ const {
   recordOutboxEvent,
   publishOutboxEvent,
   standardizeRegistrationEvent,
-  REGISTRATION_TOPIC_NAME
+  sanitizeRecipientEmail,
+  setPubSubClientForTesting,
+  REGISTRATION_TOPIC_NAME,
+  NOTIFICATION_TOPIC_NAME
 } = require('../pubsub');
 const {
   REGISTRATION_EVENTS_SCHEMA,
@@ -239,6 +242,156 @@ test('Pub/Sub: transactional outbox records event atomically and updates status'
 
   // Clean up
   await db.run('DELETE FROM outbox_events WHERE event_id = ?', outbox.eventId);
+});
+
+test('Pub/Sub: sanitizeRecipientEmail normalizes valid emails and rejects masked/anonymized strings', () => {
+  assert.strictEqual(sanitizeRecipientEmail('customer1@gmail.com'), 'customer1@gmail.com');
+  assert.strictEqual(sanitizeRecipientEmail('  Rahul.Sharma@Gmail.COM '), 'rahul.sharma@gmail.com');
+  assert.strictEqual(sanitizeRecipientEmail('meetalshi19@gmail.com'), 'meetalshi19@gmail.com');
+
+  // Must strictly reject masked emails (which contain bullet points or asterisks)
+  assert.strictEqual(sanitizeRecipientEmail('r••••l@gmail.com'), null);
+  assert.strictEqual(sanitizeRecipientEmail('c*r@test.com'), null);
+  assert.strictEqual(sanitizeRecipientEmail('m••••••••9@gmail.com'), null);
+
+  // Must reject invalid / missing strings
+  assert.strictEqual(sanitizeRecipientEmail(''), null);
+  assert.strictEqual(sanitizeRecipientEmail(null), null);
+  assert.strictEqual(sanitizeRecipientEmail('notanemail'), null);
+});
+
+test('Pub/Sub: dual-topic notification publishes to customer and never to admin email fallback', async () => {
+  const sessionId = 'SES-CUST-NOTIF-' + Date.now();
+  const customerEmail = 'customer1@gmail.com';
+  const customerName = 'Rahul Sharma';
+
+  const outbox = await recordOutboxEvent(db, {
+    eventType: 'vehicle.registration.created',
+    aggregateType: 'SESSION',
+    aggregateId: sessionId,
+    payload: {
+      session_id: sessionId,
+      plate_number: 'MH12AB1234',
+      verification_status: 'VERIFIED',
+      parking_slot: '4W-05',
+      parking_zone: 'Zone B',
+      customer_name: customerName,
+      driver_email: customerEmail,
+      driver_phone: '+91 9876543210',
+      timestamp: new Date().toISOString(),
+      evidence_uri: 'local://evidence.jpg'
+    }
+  });
+
+  const pubRes = await publishOutboxEvent(outbox.eventId);
+  assert.strictEqual(pubRes.success, true);
+  assert.ok(pubRes.notificationResult);
+  assert.strictEqual(pubRes.notificationResult.success, true);
+  // Email was processed for genuine customer
+  assert.ok(pubRes.notificationResult.results.email);
+  assert.strictEqual(pubRes.notificationResult.results.email.recipient, customerEmail);
+  assert.notStrictEqual(pubRes.notificationResult.results.email.recipient, 'eparkniyantran@gmail.com');
+
+  // Clean up
+  await db.run('DELETE FROM outbox_events WHERE event_id = ?', outbox.eventId);
+  await db.run('DELETE FROM notifications WHERE session_id = ?', sessionId);
+});
+
+test('Pub/Sub: outbox recovers cleanly from partial publishing failure without duplicate BigQuery events', async () => {
+  const sessionId = 'SES-PARTIAL-FAIL-' + Date.now();
+  const customerEmail = 'driver@gmail.com';
+
+  let regTopicPublishCount = 0;
+  let notifTopicPublishCount = 0;
+  let shouldNotifFail = true;
+
+  const mockPubSubClient = function() {
+    return {
+      topic: (topicName) => {
+        if (topicName === REGISTRATION_TOPIC_NAME) {
+          return {
+            publishMessage: async () => {
+              regTopicPublishCount++;
+              return 'msg-reg-id-1001';
+            }
+          };
+        }
+        if (topicName === NOTIFICATION_TOPIC_NAME) {
+          return {
+            publishMessage: async () => {
+              notifTopicPublishCount++;
+              if (shouldNotifFail) {
+                throw new Error('Simulated transient network timeout on notification topic');
+              }
+              return 'msg-notif-id-2002';
+            }
+          };
+        }
+        return { publishMessage: async () => 'msg-default' };
+      }
+    };
+  };
+
+  setPubSubClientForTesting(mockPubSubClient);
+  process.env.TEST_PUBSUB_ACTIVE = 'true';
+  process.env.ENABLE_PUBSUB = 'true';
+
+  try {
+    const outbox = await recordOutboxEvent(db, {
+      eventType: 'vehicle.registration.created',
+      aggregateType: 'SESSION',
+      aggregateId: sessionId,
+      payload: {
+        session_id: sessionId,
+        plate_number: 'MH12AB1234',
+        verification_status: 'VERIFIED',
+        parking_slot: '4W-05',
+        parking_zone: 'Zone B',
+        customer_name: 'Rohit Sharma',
+        driver_email: customerEmail,
+        timestamp: new Date().toISOString()
+      }
+    });
+
+    // 1. Initial Attempt: Topic 1 succeeds, Topic 2 fails
+    const firstAttempt = await publishOutboxEvent(outbox.eventId);
+    assert.strictEqual(firstAttempt.pubsubPublished, true);
+    assert.strictEqual(firstAttempt.notificationPubsubPublished, false);
+    assert.strictEqual(regTopicPublishCount, 1);
+    assert.strictEqual(notifTopicPublishCount, 1);
+
+    // Assert DB row is marked FAILED and retains _registration_published in payload
+    const failedRow = await db.get('SELECT * FROM outbox_events WHERE event_id = ?', outbox.eventId);
+    assert.strictEqual(failedRow.status, 'FAILED');
+    assert.ok(failedRow.last_error.includes('Notification: Simulated transient network timeout'));
+    const failedPayload = JSON.parse(failedRow.payload);
+    assert.strictEqual(failedPayload._registration_published, true);
+    assert.strictEqual(failedPayload._registration_msg_id, 'msg-reg-id-1001');
+
+    // 2. Retry Attempt: Notification topic is now healthy
+    shouldNotifFail = false;
+    const retryAttempt = await publishOutboxEvent(outbox.eventId);
+    assert.strictEqual(retryAttempt.pubsubPublished, true);
+    assert.strictEqual(retryAttempt.notificationPubsubPublished, true);
+
+    // CRITICAL ASSERTION: Topic 1 (BigQuery) was SKIPPED on retry, count remains 1!
+    assert.strictEqual(regTopicPublishCount, 1, 'BigQuery topic must NOT be republished on retry');
+    assert.strictEqual(notifTopicPublishCount, 2, 'Notification topic must be re-attempted and succeed');
+
+    // Assert DB row is now marked PUBLISHED
+    const publishedRow = await db.get('SELECT * FROM outbox_events WHERE event_id = ?', outbox.eventId);
+    assert.strictEqual(publishedRow.status, 'PUBLISHED');
+    assert.strictEqual(publishedRow.last_error, null);
+    assert.ok(publishedRow.published_at);
+
+    // Clean up
+    await db.run('DELETE FROM outbox_events WHERE event_id = ?', outbox.eventId);
+    await db.run('DELETE FROM notifications WHERE session_id = ?', sessionId);
+  } finally {
+    delete process.env.TEST_PUBSUB_ACTIVE;
+    delete process.env.ENABLE_PUBSUB;
+    setPubSubClientForTesting(null);
+  }
 });
 
 // ==============================================================================

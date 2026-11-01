@@ -985,6 +985,7 @@ const server = http.createServer(async (req, res) => {
               entry_timestamp: entryTime,
               evidence_uri: uploadResult.uri || uploadResult.objectPath,
               evidence_object: uploadResult.uri || uploadResult.objectPath,
+              customer_name: body.customer_name || body.customerName || body.owner_name || vehicle.owner_name || assignedOwner,
               driver_phone: driverPhone,
               driver_email: driverEmail,
               driver_contact_id: driverContact ? driverContact.contact_id : null,
