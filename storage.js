@@ -70,13 +70,15 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
 
-  // Consolidated date folder: standard DD-MM-YYYY format, defaulting to 27-11-2026
-  const dateFolder = process.env.EVIDENCE_DATE_FOLDER || '27-11-2026';
+  // Date folder in standard ISO format YYYY-MM-DD (e.g. 2026-11-01)
+  const dateFolder = process.env.EVIDENCE_DATE_FOLDER || `${year}-${month}-${day}`;
   
-  const ext = (mimeType === 'image/png') ? 'png' : (mimeType === 'image/webp' ? 'webp' : (mimeType === 'image/svg+xml' ? 'svg' : 'jpg'));
+  const ext = (mimeType === 'image/svg+xml' || (!mimeType && imageBuffer.toString('utf8', 0, 4) === '<svg')) ? 'svg' : ((mimeType === 'image/png') ? 'png' : (mimeType === 'image/webp' ? 'webp' : 'jpg'));
   const plateClean = (plate || 'vehicle').replace(/[^a-zA-Z0-9]/g, '').toUpperCase() || 'VEHICLE';
-  const filename = `${plateClean}_number_plate.${ext}`;
-  const gcsObjectPath = `${dateFolder}/${filename}`;
+  
+  // Exact path format: YYYY-MM-DD/SESSION_ID/number-plate.svg
+  const filename = (ext === 'svg') ? 'number-plate.svg' : `number-plate.${ext}`;
+  const gcsObjectPath = `${dateFolder}/${sessionId}/${filename}`;
 
   // If GCS bucket is configured and SDK available, attempt real GCS upload
   if (bucketName && StorageClient && process.env.NODE_ENV !== 'test') {
@@ -101,14 +103,6 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
         validation: 'crc32c'
       });
 
-      // Also save direct number_plate alias in the date folder
-      try {
-        await bucket.file(`${dateFolder}/number_plate.${ext}`).save(imageBuffer, {
-          contentType: mimeType || (ext === 'svg' ? 'image/svg+xml' : 'image/png'),
-          resumable: false
-        });
-      } catch (_) {}
-
       // Clean up obsolete scattered root folders in the background
       cleanupLegacyBucketFolders(bucketName).catch(err => {
         logger.warn(`Background legacy folder cleanup error: ${err.message}`);
@@ -132,14 +126,14 @@ async function uploadVehicleEvidence({ sessionId, plate, imageBuffer, mimeType, 
 
   // Local filesystem fallback (for offline development, CI, or when bucket not configured)
   try {
-    const localBaseDir = path.join(__dirname, 'data', 'evidence', dateFolder);
+    const localBaseDir = path.join(__dirname, 'data', 'evidence', dateFolder, sessionId);
     if (!fs.existsSync(localBaseDir)) {
       fs.mkdirSync(localBaseDir, { recursive: true });
     }
     const localFilePath = path.join(localBaseDir, filename);
     fs.writeFileSync(localFilePath, imageBuffer);
 
-    const relativeLocalPath = path.join('data', 'evidence', dateFolder, filename);
+    const relativeLocalPath = path.join('data', 'evidence', dateFolder, sessionId, filename);
     const mockUri = bucketName ? `gs://${bucketName}/${gcsObjectPath}` : `local://${relativeLocalPath}`;
 
     return {
@@ -285,13 +279,12 @@ async function streamEvidenceObject(objectPath, res, reqMethod = 'GET') {
 }
 
 /**
- * Cleans up legacy scattered folders (reports/, vehicle-images/, vehicle-evidence/, root backups/)
- * so the bucket cleanly retains only the single consolidated date folder (e.g. 27-11-2026/).
+ * Cleans up legacy scattered folders (reports/, vehicle-images/, vehicle-evidence/, obsolete date formats)
+ * so the bucket cleanly retains only the clean date folders (YYYY-MM-DD/) and backups/.
  */
 async function cleanupLegacyBucketFolders(targetBucket) {
   const bucketName = targetBucket || process.env.GCS_BUCKET_NAME;
   const projectId = process.env.GCP_PROJECT_ID || 'epark-niyantran-2026';
-  const dateFolder = process.env.EVIDENCE_DATE_FOLDER || '27-11-2026';
 
   if (!bucketName || !StorageClient || process.env.NODE_ENV === 'test') {
     return { success: false, reason: 'GCS unconfigured or test environment' };
@@ -307,23 +300,9 @@ async function cleanupLegacyBucketFolders(targetBucket) {
 
     for (const file of files) {
       const name = file.name;
-      // Any file outside the consolidated dateFolder is obsolete legacy
-      if (
-        name.startsWith('reports/') ||
-        name.startsWith('vehicle-images/') ||
-        name.startsWith('vehicle-evidence/') ||
-        name.startsWith('backups/')
-      ) {
-        // If it was an image and target dateFolder doesn't have plate image, copy before deleting
-        if (name.endsWith('.png') || name.endsWith('.jpg') || name.endsWith('.webp')) {
-          const destName = `${dateFolder}/UP32AH0001_number_plate.png`;
-          try {
-            const [destExists] = await bucket.file(destName).exists();
-            if (!destExists) {
-              await file.copy(bucket.file(destName));
-            }
-          } catch (_) {}
-        }
+      // Valid root folders are strictly YYYY-MM-DD/ and backups/
+      const isValid = /^\d{4}-\d{2}-\d{2}\//.test(name) || name.startsWith('backups/');
+      if (!isValid) {
         await file.delete({ ignoreNotFound: true });
         deletedCount++;
         deletedFiles.push(name);

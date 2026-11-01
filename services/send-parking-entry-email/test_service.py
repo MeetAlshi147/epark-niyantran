@@ -524,16 +524,19 @@ class TestEmailService(unittest.TestCase):
 
         self.assertEqual(res["status"], "STORED")
         self.assertEqual(res["bucket"], "epark-vehicle-evidence-epark-niyantran-2026")
-        self.assertEqual(res["date_folder"], "27-11-2026")
-        self.assertEqual(res["record_path"], "27-11-2026/booking-record.json")
-        self.assertEqual(res["plate_image_path"], "27-11-2026/UP32AH0001_number_plate.png")
-        self.assertEqual(res["backup_path"], "27-11-2026/backups/parking-record.json")
-        self.assertEqual(res["backup_date_path"], "27-11-2026/backups/27-11-2026/parking-record.json")
+        self.assertEqual(res["date_folder"], "2026-11-01")
+        self.assertEqual(res["session_id"], "SES-20261101-ABCD")
+        self.assertEqual(res["record_path"], "2026-11-01/SES-20261101-ABCD/booking-record.json")
+        self.assertEqual(res["plate_svg_path"], "2026-11-01/SES-20261101-ABCD/number-plate.svg")
+        self.assertEqual(res["receipt_path"], "2026-11-01/SES-20261101-ABCD/receipt.html")
+        self.assertEqual(res["backup_path"], "backups/parking-record.json")
 
-        # Verify all 6 target URIs were registered strictly under 27-11-2026/
+        # Verify all 6 target URIs were registered
         self.assertEqual(len(res["uploaded_uris"]), 6)
-        for uri in res["uploaded_uris"]:
-            self.assertIn("27-11-2026", uri)
+        self.assertIn("2026-11-01/SES-20261101-ABCD/booking-record.json", res["uploaded_uris"][0])
+        self.assertIn("2026-11-01/SES-20261101-ABCD/number-plate.svg", res["uploaded_uris"][1])
+        self.assertIn("2026-11-01/SES-20261101-ABCD/receipt.html", res["uploaded_uris"][2])
+        self.assertIn("backups/parking-record.json", res["uploaded_uris"][3])
 
     def test_booking_confirmation_triggers_email_first_then_bucket_storage(self):
         """
