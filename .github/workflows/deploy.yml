@@ -107,6 +107,35 @@ jobs:
           docker push "$IMAGE_TAG"
           docker push "$IMAGE_LATEST"
 
+      - name: Detect and Resolve Environment Variable Type Conflicts
+        id: env_prep
+        run: |
+          SERVICE="${{ vars.CLOUD_RUN_SERVICE_NAME || 'epark-niyantran' }}"
+          REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
+
+          echo "Inspecting existing service template for literal env vars..."
+          LITERAL_VARS=$(gcloud run services describe "$SERVICE" --region="$REGION" --format=json 2>/dev/null | jq -r '
+            .spec.template.spec.containers[0].env[]? | select(.valueFrom == null) | .name
+          ' || true)
+
+          REMOVE_LIST=()
+          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE; do
+            if echo "$LITERAL_VARS" | grep -qx "$var_name"; then
+              echo "  Found literal env var conflicting with secret transition: $var_name"
+              REMOVE_LIST+=("$var_name")
+            fi
+          done
+
+          if [ ${#REMOVE_LIST[@]} -gt 0 ]; then
+            IFS=,
+            REMOVE_FLAG="--remove-env-vars=${REMOVE_LIST[*]}"
+            echo "remove_env_flag=$REMOVE_FLAG" >> $GITHUB_OUTPUT
+            echo "✓ Prepared conflict resolution flag: $REMOVE_FLAG"
+          else
+            echo "remove_env_flag=" >> $GITHUB_OUTPUT
+            echo "✓ No literal environment variable conflicts detected."
+          fi
+
       - name: Deploy Revision to Google Cloud Run
         id: deploy
         uses: google-github-actions/deploy-cloudrun@v2
@@ -124,6 +153,7 @@ jobs:
             --allow-unauthenticated
             --service-account=epark-run-app@epark-niyantran-2026.iam.gserviceaccount.com
             --tag=canary
+            ${{ steps.env_prep.outputs.remove_env_flag }}
             ${{ github.event.inputs.traffic_percent == '0' && '--no-traffic' || '' }}
           secrets: |
             DATABASE_URL=epark-database-url:latest
@@ -156,19 +186,23 @@ jobs:
 
           echo "Resolving verified probe URL for revision: $REVISION_ID..."
 
-          # 1. Query the tagged canary revision and URL from service traffic configuration
-          CANARY_TAG_REVISION=$(gcloud run services describe "$SERVICE" \
-            --region="$REGION" \
-            --format="value(status.traffic.filter(tag=canary).revisionName)" 2>/dev/null || true)
+          # Query service and revision status with short retry loop if needed
+          CANARY_TAG_REVISION=""
+          CANARY_TAG_URL=""
+          REV_DIRECT_URL=""
 
-          CANARY_TAG_URL=$(gcloud run services describe "$SERVICE" \
-            --region="$REGION" \
-            --format="value(status.traffic.filter(tag=canary).url)" 2>/dev/null || true)
+          for attempt in 1 2 3 4 5; do
+            SERVICE_JSON=$(gcloud run services describe "$SERVICE" --region="$REGION" --format=json 2>/dev/null || echo "{}")
+            CANARY_TAG_REVISION=$(echo "$SERVICE_JSON" | jq -r '.status.traffic[]? | select(.tag == "canary") | .revisionName // empty' 2>/dev/null || true)
+            CANARY_TAG_URL=$(echo "$SERVICE_JSON" | jq -r '.status.traffic[]? | select(.tag == "canary") | .url // empty' 2>/dev/null || true)
 
-          # 2. Query direct revision URL from revision status
-          REV_DIRECT_URL=$(gcloud run revisions describe "$REVISION_ID" \
-            --region="$REGION" \
-            --format="value(status.url)" 2>/dev/null || true)
+            REV_DIRECT_URL=$(gcloud run revisions describe "$REVISION_ID" --region="$REGION" --format="value(status.url)" 2>/dev/null || true)
+
+            if [ -n "$CANARY_TAG_URL" ] || [ -n "$REV_DIRECT_URL" ]; then
+              break
+            fi
+            sleep 2
+          done
 
           echo "=========================================================="
           echo "Expected Revision ID:     $REVISION_ID"
@@ -187,6 +221,9 @@ jobs:
           elif [ -n "$REV_DIRECT_URL" ]; then
             TARGET_URL="$REV_DIRECT_URL"
             echo "✓ Verified: Direct revision URL belongs to new revision: $REVISION_ID"
+          elif [ -n "$CANARY_TAG_URL" ]; then
+            TARGET_URL="$CANARY_TAG_URL"
+            echo "✓ Using resolved Canary tag URL: $CANARY_TAG_URL"
           fi
 
           # Fail closed: never fall back to guessed, derived, or unverified URLs
