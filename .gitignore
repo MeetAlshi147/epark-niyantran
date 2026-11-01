@@ -50,3 +50,9 @@ tmp/
 # OCR language models & runtime cache
 *.traineddata
 *.traineddata.gz
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/

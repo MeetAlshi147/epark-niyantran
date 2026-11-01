@@ -1,0 +1,151 @@
+name: Deploy Email Dispatcher to Cloud Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_firestore:
+        description: 'Enable Firestore Persistent Idempotency (true/false)'
+        type: boolean
+        default: true
+        required: true
+      test_auth_after_deploy:
+        description: 'Run Stage 6 SMTP Authentication Diagnostic after deployment'
+        type: boolean
+        default: false
+        required: true
+
+concurrency:
+  group: email-service-deployment
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy:
+    name: Test & Deploy send-parking-entry-email
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write # Required for keyless Workload Identity Federation
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r services/send-parking-entry-email/requirements.txt
+
+      - name: Run Automated Email Service Unit Tests (Mocked SMTP)
+        run: |
+          python -m unittest services/send-parking-entry-email/test_service.py
+
+      # Keyless Workload Identity Federation
+      - name: Authenticate to Google Cloud via WIF
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER || vars.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT || vars.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Configure Cloud Resources & Secrets Pre-requisites
+        run: |
+          PROJECT_ID="${{ vars.GCP_PROJECT_ID }}"
+          REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
+          PROJECT_NUM="${{ vars.GCP_PROJECT_NUMBER }}"
+          
+          echo "--> [1/4] Ensuring diagnostic token exists in Secret Manager..."
+          if ! gcloud secrets describe parking-email-diagnostic-token --project="$PROJECT_ID" >/dev/null 2>&1; then
+            echo "Creating secret parking-email-diagnostic-token..."
+            DIAG_TOKEN=$(openssl rand -hex 16)
+            printf "%s" "$DIAG_TOKEN" | gcloud secrets create parking-email-diagnostic-token \
+              --data-file=- \
+              --replication-policy="automatic" \
+              --project="$PROJECT_ID"
+          fi
+          
+          # Ensure Cloud Run service account has accessor permission on secrets
+          RUN_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
+          gcloud secrets add-iam-policy-binding parking-email-diagnostic-token \
+            --member="serviceAccount:${RUN_SA}" \
+            --role="roles/secretmanager.secretAccessor" \
+            --project="$PROJECT_ID" 2>&1 || true
+
+          echo "--> [2/4] Checking Pub/Sub subscription backoff policy..."
+          # Update push subscription retry backoff to stop retry storms on 454
+          for sub in $(gcloud pubsub topics list-subscriptions parking-email-notifications --project="$PROJECT_ID" --format="value(.)" 2>/dev/null || true); do
+            echo "Applying exponential backoff to subscription $sub..."
+            gcloud pubsub subscriptions update "$sub" \
+              --min-retry-delay=15s \
+              --max-retry-delay=600s \
+              --project="$PROJECT_ID" 2>&1 || true
+          done
+
+          echo "--> [3/4] Checking Firestore configuration if requested..."
+          if [ "${{ github.event.inputs.enable_firestore }}" = "true" ]; then
+            gcloud services enable firestore.googleapis.com --project="$PROJECT_ID" 2>&1 || true
+            if ! gcloud firestore databases describe --project="$PROJECT_ID" >/dev/null 2>&1; then
+              echo "Creating Firestore native database in $REGION..."
+              gcloud firestore databases create --location="$REGION" --type=firestore-native --project="$PROJECT_ID" 2>&1 || true
+            fi
+            gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+              --member="serviceAccount:${RUN_SA}" \
+              --role="roles/datastore.user" \
+              --condition=None 2>&1 || true
+          fi
+
+      - name: Deploy Revision to Google Cloud Run
+        run: |
+          cd services/send-parking-entry-email
+          gcloud run deploy send-parking-entry-email \
+            --source=. \
+            --region="${{ vars.GCP_REGION || 'asia-south1' }}" \
+            --set-secrets="EMAIL_USER=parking-email-sender:latest,EMAIL_PASSWORD=parking-email-password:latest,DIAGNOSTIC_TOKEN=parking-email-diagnostic-token:latest" \
+            --set-env-vars="GCP_PROJECT_ID=${{ vars.GCP_PROJECT_ID }},ENABLE_FIRESTORE=${{ github.event.inputs.enable_firestore }},FIRESTORE_COLLECTION=email_delivery_idempotency" \
+            --memory=256Mi \
+            --timeout=60s \
+            --min-instances=0 \
+            --max-instances=5 \
+            --project="${{ vars.GCP_PROJECT_ID }}"
+
+      - name: Run Controlled Diagnostic Verification
+        env:
+          SERVICE_URL: https://send-parking-entry-email-492781508307.asia-south1.run.app
+          TEST_AUTH: ${{ github.event.inputs.test_auth_after_deploy }}
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          echo "================================================================="
+          echo "Verifying Cloud Run Deployment & SMTP Status"
+          echo "================================================================="
+          
+          # Fetch identity token for Cloud Run authorization
+          ID_TOKEN=$(gcloud auth print-identity-token 2>/dev/null || echo "")
+          AUTH_HEADER=""
+          if [ -n "$ID_TOKEN" ]; then
+            AUTH_HEADER="Authorization: Bearer $ID_TOKEN"
+          fi
+          
+          echo "--> [1/2] Checking Public Health Probe..."
+          HEALTH_STATUS=$(curl -s -o /tmp/health.json -w "%{http_code}" -H "$AUTH_HEADER" "$SERVICE_URL/health" || echo "000")
+          echo "Health check HTTP response: $HEALTH_STATUS"
+          cat /tmp/health.json || true
+          echo ""
+
+          echo "--> [2/2] Running Protected Diagnostic Check..."
+          DIAG_TOKEN=$(gcloud secrets versions access latest --secret=parking-email-diagnostic-token --project="$PROJECT_ID" 2>/dev/null || echo "")
+          
+          curl -s \
+            -H "$AUTH_HEADER" \
+            -H "X-Diagnostic-Token: $DIAG_TOKEN" \
+            "$SERVICE_URL/diagnostic?test_auth=$TEST_AUTH" | jq . || true

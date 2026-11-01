@@ -33,6 +33,7 @@ coverage/
 .vscode/
 .idea/
 
-# Documentation
+# Documentation & standalone services
 docs/
 *.md
+services/
