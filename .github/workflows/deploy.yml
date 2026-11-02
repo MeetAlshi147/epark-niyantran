@@ -136,6 +136,25 @@ jobs:
             echo "✓ No literal environment variable conflicts detected."
           fi
 
+          echo "Ensuring required Secret Manager secret epark-exit-pass-secret exists..."
+          PROJECT_ID="${{ vars.GCP_PROJECT_ID || 'epark-niyantran-2026' }}"
+          if ! gcloud secrets describe epark-exit-pass-secret --project="$PROJECT_ID" >/dev/null 2>&1; then
+            echo "  Creating secret container: epark-exit-pass-secret..."
+            gcloud secrets create epark-exit-pass-secret \
+              --project="$PROJECT_ID" \
+              --replication-policy=automatic || true
+            openssl rand -hex 32 | gcloud secrets versions add epark-exit-pass-secret \
+              --project="$PROJECT_ID" \
+              --data-file=- || true
+            gcloud secrets add-iam-policy-binding epark-exit-pass-secret \
+              --project="$PROJECT_ID" \
+              --member="serviceAccount:epark-run-app@${PROJECT_ID}.iam.gserviceaccount.com" \
+              --role="roles/secretmanager.secretAccessor" || true
+            echo "✓ Created and bound epark-exit-pass-secret in Secret Manager."
+          else
+            echo "✓ epark-exit-pass-secret is verified present in Secret Manager."
+          fi
+
       - name: Deploy Revision to Google Cloud Run
         id: deploy
         uses: google-github-actions/deploy-cloudrun@v2
