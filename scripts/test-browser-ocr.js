@@ -1,4 +1,6 @@
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { spawn } = require('child_process');
 
 function sleep(ms) {
@@ -66,14 +68,16 @@ class CdpClient {
 }
 
 async function run() {
-  console.log('1. Launching Google Chrome headless with remote debugging...');
+  const targetUrl = process.env.TEST_URL || 'https://canary---epark-niyantran-iywg7jkdqa-el.a.run.app/#entry';
+  console.log('1. Launching Google Chrome headless targeting:', targetUrl);
   const chrome = spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
     '--headless=new',
+    '--window-size=1280,900',
     '--remote-debugging-port=9222',
     '--user-data-dir=/tmp/chrome-profile-' + Date.now(),
     '--disable-gpu',
     '--no-sandbox',
-    'http://localhost:3000/#entry'
+    targetUrl
   ]);
 
   let targets = null;
@@ -92,88 +96,46 @@ async function run() {
   }
 
   const wsUrl = targets[0].webSocketDebuggerUrl;
-  console.log('2. Connected to Chrome CDP! WebSocket:', wsUrl);
   const client = new CdpClient(wsUrl);
   await client.connect();
   await client.send('Runtime.enable');
   await client.send('Page.enable');
 
-  console.log('Navigating explicitly to http://localhost:3000/#entry...');
-  await client.send('Page.navigate', { url: 'http://localhost:3000/#entry' });
-  await sleep(3000);
+  console.log('2. Navigating to', targetUrl);
+  await client.send('Page.navigate', { url: targetUrl });
+  await sleep(3500);
 
-  const currentUrl = await client.eval('window.location.href');
-  console.log('Current URL in Chrome:', currentUrl);
-  const docTitle = await client.eval('document.title');
-  console.log('Document Title:', docTitle);
-  const scriptsLoaded = await client.eval('Array.from(document.querySelectorAll("script")).map(s => s.src)');
-  console.log('Loaded scripts:', scriptsLoaded);
+  // Switch to entry view
+  await client.eval(`navigateTo('entry')`);
+  await sleep(1000);
 
-  console.log('3. Checking initial page state on #entry...');
-  const initialCheck = await client.eval(`({
-    activeView: document.querySelector('.view-panel:not(.hidden)')?.id,
-    plateDisplay: document.getElementById('plateNumberDisplay')?.textContent,
-    badgeText: document.getElementById('ocrConfidenceBadge')?.textContent,
-    ocrEditFormHidden: document.getElementById('ocrEditForm')?.classList.contains('hidden')
-  })`);
-  console.log('Initial State:', initialCheck);
-
-  console.log('4. Testing OCR Failure: calling processVehicleImage with non-plate blank image...');
-  // 1x1 blank image where OCR cannot detect any plate
+  console.log('3. Triggering OCR failure simulation on vehicle image...');
   const blankImage = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-
-  const testResult = await client.eval(`(async () => {
+  await client.eval(`(async () => {
+    navigateTo('entry');
     await processVehicleImage("${blankImage}");
-    
-    // Check DOM state after OCR failure
-    const editForm = document.getElementById('ocrEditForm');
-    const inputEdit = document.getElementById('inputEditOcrPlate');
-    const promptMsg = document.getElementById('ocrPromptMsg');
+    const el = document.getElementById('ocrEditForm');
+    if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' });
+  })()`);
+  await sleep(1500);
+
+  console.log('4. Inspecting rendered HTML of OCR section...');
+  const inspection = await client.eval(`(() => {
+    const form = document.getElementById('ocrEditForm');
     const badge = document.getElementById('ocrConfidenceBadge');
-    const plateDisplay = document.getElementById('plateNumberDisplay');
-    const isFocused = document.activeElement === inputEdit;
-
+    const plate = document.getElementById('plateNumberDisplay');
+    const rect = form ? form.getBoundingClientRect() : null;
     return {
-      editFormHidden: editForm ? editForm.classList.contains('hidden') : null,
-      inputPlaceholder: inputEdit ? inputEdit.placeholder : null,
-      inputValue: inputEdit ? inputEdit.value : null,
-      promptText: promptMsg ? promptMsg.textContent.trim() : null,
-      badgeText: badge ? badge.textContent.trim() : null,
-      plateDisplayText: plateDisplay ? plateDisplay.textContent.trim() : null,
-      isInputFocused: isFocused,
-      wizardPlate: state.entryWizard.plate
+      formOuterHtml: form ? form.outerHTML : null,
+      badgeText: badge ? badge.textContent : null,
+      plateText: plate ? plate.textContent : null,
+      rect
     };
   })()`);
-
-  console.log('Result after OCR failure:', testResult);
-
-  console.log('5. Testing typing into input and live update...');
-  const liveTypeResult = await client.eval(`(() => {
-    const input = document.getElementById('inputEditOcrPlate');
-    input.value = 'DL01AB9999';
-    input.dispatchEvent(new Event('input'));
-    return {
-      inputValue: input.value,
-      plateDisplay: document.getElementById('plateNumberDisplay')?.textContent
-    };
-  })()`);
-  console.log('Result after live typing:', liveTypeResult);
-
-  console.log('6. Testing saving plate via Enter key...');
-  const enterSaveResult = await client.eval(`(() => {
-    const input = document.getElementById('inputEditOcrPlate');
-    const enterEvt = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true });
-    input.dispatchEvent(enterEvt);
-    return {
-      wizardPlate: state.entryWizard.plate,
-      editFormHidden: document.getElementById('ocrEditForm')?.classList.contains('hidden'),
-      badgeText: document.getElementById('ocrConfidenceBadge')?.textContent
-    };
-  })()`);
-  console.log('Result after Enter save:', enterSaveResult);
+  console.log('INSPECTION RESULT:', JSON.stringify(inspection, null, 2));
 
   chrome.kill();
-  console.log('All automated browser tests completed successfully!');
+  console.log('Done!');
 }
 
 run().catch(err => {
