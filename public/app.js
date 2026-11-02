@@ -1055,6 +1055,7 @@ function stopCameraStream() {
 
 async function processVehicleImage(dataUrl) {
   state.entryWizard.evidenceDataUrl = dataUrl;
+  state.entryWizard.isManualEntry = false;
   const previewImg = document.getElementById('previewImage');
   if (previewImg) previewImg.src = dataUrl;
 
@@ -1087,7 +1088,9 @@ async function processVehicleImage(dataUrl) {
   // 2. Client-side Tesseract.js in-browser fallback
   if (!recognizedPlate && window.Tesseract && typeof window.Tesseract.recognize === 'function') {
     try {
-      const { data: { text, confidence } } = await window.Tesseract.recognize(dataUrl, 'eng');
+      const tessPromise = window.Tesseract.recognize(dataUrl, 'eng');
+      const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Tesseract timeout')), 3000));
+      const { data: { text, confidence } } = await Promise.race([tessPromise, timeoutPromise]);
       if (text && text.trim()) {
         const cleaned = text.toUpperCase().replace(/[^A-Z0-9\s]/g, ' ');
         const match = cleaned.match(/\b([A-Z]{2})\s*([0-9OQILZSB]{1,2})\s*([A-Z]{1,3})\s*([0-9OQILZSB]{4})\b/) ||
@@ -1099,7 +1102,7 @@ async function processVehicleImage(dataUrl) {
         }
       }
     } catch (tessErr) {
-      console.warn('Client Tesseract fallback error:', tessErr);
+      console.warn('Client Tesseract fallback error / timeout:', tessErr.message || tessErr);
     }
   }
 
@@ -1120,7 +1123,7 @@ async function processVehicleImage(dataUrl) {
   } else {
     // OCR failed to detect plate -> Open directly to enter details
     state.entryWizard.plate = '';
-    state.entryWizard.isManualEntry = true;
+    state.entryWizard.isManualEntry = false;
     state.entryWizard.ocrConfidence = null;
     updateHSRPDisplay('', 'failed');
 
@@ -1166,12 +1169,12 @@ function updateHSRPDisplay(plate, badgeType) {
   }
 
   if (confBadge) {
-    if (badgeType === 'manual' || state.entryWizard.isManualEntry) {
-      confBadge.textContent = 'Manually Entered';
-      confBadge.className = 'text-blue-400 font-bold text-[11px] bg-blue-500/10 px-2 py-0.5 rounded-full border border-blue-500/20';
-    } else if (badgeType === 'failed' || (!display && !state.entryWizard.plate)) {
+    if (badgeType === 'failed' || (!display && !state.entryWizard.plate)) {
       confBadge.textContent = 'Not Detected • Enter Manually';
       confBadge.className = 'text-amber-400 font-bold text-[11px] bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20';
+    } else if (badgeType === 'manual' || state.entryWizard.isManualEntry) {
+      confBadge.textContent = 'Manually Entered';
+      confBadge.className = 'text-blue-400 font-bold text-[11px] bg-blue-500/10 px-2 py-0.5 rounded-full border border-blue-500/20';
     } else {
       confBadge.textContent = `${state.entryWizard.ocrConfidence || '95%'} confidence`;
       confBadge.className = 'text-emerald-400 font-bold text-[11px] bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20';
