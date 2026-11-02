@@ -774,24 +774,90 @@ function initEntryWorkflow() {
   const inputEditPlate = document.getElementById('inputEditOcrPlate');
   const btnSavePlate = document.getElementById('btnSaveOcrEdit');
   const btnCancelPlate = document.getElementById('btnCancelOcrEdit');
+  const btnRunTesseract = document.getElementById('btnRunTesseract');
+  const ocrPromptMsg = document.getElementById('ocrPromptMsg');
 
   if (btnEditPlate && ocrEditForm && inputEditPlate) {
     btnEditPlate.addEventListener('click', () => {
       ocrEditForm.classList.remove('hidden');
-      inputEditPlate.value = state.entryWizard.plate;
+      if (ocrPromptMsg) {
+        ocrPromptMsg.innerHTML = '<i data-lucide="edit-3" class="w-3.5 h-3.5 flex-shrink-0"></i><span>Edit vehicle registration number:</span>';
+        ocrPromptMsg.className = 'text-[11px] text-blue-400 font-medium flex items-center space-x-1.5';
+        initIcons();
+      }
+      inputEditPlate.value = state.entryWizard.plate || '';
       inputEditPlate.focus();
+      inputEditPlate.select();
     });
 
-    btnCancelPlate?.addEventListener('click', () => ocrEditForm.classList.add('hidden'));
+    btnCancelPlate?.addEventListener('click', () => {
+      if (state.entryWizard.plate) {
+        ocrEditForm.classList.add('hidden');
+        updateHSRPDisplay(state.entryWizard.plate, state.entryWizard.isManualEntry ? 'manual' : 'ocr');
+      } else {
+        showToast('Notice', 'Please enter a vehicle registration number to proceed', 'info');
+      }
+    });
 
-    btnSavePlate?.addEventListener('click', () => {
+    const saveManualPlate = () => {
       const val = inputEditPlate.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (val) {
+        if (val.length < 4) {
+          showToast('Invalid Plate', 'Please enter at least 4 alphanumeric characters', 'warning');
+          return;
+        }
         state.entryWizard.plate = val;
-        updateHSRPDisplay(val);
+        state.entryWizard.isManualEntry = true;
+        updateHSRPDisplay(val, 'manual');
         ocrEditForm.classList.add('hidden');
         lookupRtoVehicle(val);
-        showToast('Plate Updated', `Manually corrected to ${val}`, 'info');
+        const confirmPlate = document.getElementById('confirmPlate');
+        if (confirmPlate) confirmPlate.textContent = val;
+        showToast('Plate Saved', `Vehicle registration set to ${val}`, 'info');
+      } else {
+        showToast('Empty Plate', 'Please enter a vehicle registration number', 'warning');
+      }
+    };
+
+    btnSavePlate?.addEventListener('click', saveManualPlate);
+
+    inputEditPlate.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveManualPlate();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        if (state.entryWizard.plate) {
+          ocrEditForm.classList.add('hidden');
+        }
+      }
+    });
+
+    inputEditPlate.addEventListener('input', (e) => {
+      const cleaned = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      e.target.value = cleaned;
+      const plateDisp = document.getElementById('plateNumberDisplay');
+      if (plateDisp) {
+        if (cleaned) {
+          const formatted = cleaned.length > 4 
+            ? `${cleaned.substring(0, 2)} ${cleaned.substring(2, 4)} ${cleaned.substring(4, cleaned.length - 4)} ${cleaned.substring(cleaned.length - 4)}` 
+            : cleaned;
+          plateDisp.textContent = formatted.trim();
+          plateDisp.classList.remove('opacity-50');
+        } else {
+          plateDisp.textContent = 'ENTER PLATE';
+          plateDisp.classList.add('opacity-50');
+        }
+      }
+    });
+  }
+
+  if (btnRunTesseract) {
+    btnRunTesseract.addEventListener('click', () => {
+      if (state.entryWizard.evidenceDataUrl) {
+        processVehicleImage(state.entryWizard.evidenceDataUrl);
+      } else {
+        showToast('No Image', 'Please capture or upload a vehicle image first', 'warning');
       }
     });
   }
@@ -893,6 +959,34 @@ function initEntryWorkflow() {
 }
 
 function setEntryStep(stepNum) {
+  // If advancing past Step 1, ensure plate is captured or saved
+  if (stepNum > 1 && state.entryWizard.step === 1) {
+    const inputEditPlate = document.getElementById('inputEditOcrPlate');
+    if (inputEditPlate && inputEditPlate.value.trim() && !state.entryWizard.plate) {
+      const val = inputEditPlate.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (val.length >= 4) {
+        state.entryWizard.plate = val;
+        state.entryWizard.isManualEntry = true;
+        updateHSRPDisplay(val, 'manual');
+        lookupRtoVehicle(val);
+        const ocrEditForm = document.getElementById('ocrEditForm');
+        if (ocrEditForm) ocrEditForm.classList.add('hidden');
+      }
+    }
+
+    if (!state.entryWizard.plate) {
+      const ocrEditForm = document.getElementById('ocrEditForm');
+      if (ocrEditForm) ocrEditForm.classList.remove('hidden');
+      if (inputEditPlate) {
+        inputEditPlate.focus();
+        inputEditPlate.classList.add('border-amber-500');
+        setTimeout(() => inputEditPlate.classList.remove('border-amber-500'), 2000);
+      }
+      showToast('Plate Required', 'Please enter a vehicle registration number before proceeding', 'warning');
+      return;
+    }
+  }
+
   state.entryWizard.step = stepNum;
 
   // Update indicators
@@ -1012,39 +1106,89 @@ async function processVehicleImage(dataUrl) {
   // 3. Apply recognized plate
   if (recognizedPlate) {
     state.entryWizard.plate = recognizedPlate;
+    state.entryWizard.isManualEntry = false;
     state.entryWizard.ocrConfidence = confidenceScore;
-    updateHSRPDisplay(recognizedPlate);
+    updateHSRPDisplay(recognizedPlate, 'ocr');
     lookupRtoVehicle(recognizedPlate);
     const inputEdit = document.getElementById('inputEditOcrPlate');
     if (inputEdit) inputEdit.value = recognizedPlate;
     const confirmPlate = document.getElementById('confirmPlate');
     if (confirmPlate) confirmPlate.textContent = recognizedPlate;
+    const ocrEditForm = document.getElementById('ocrEditForm');
+    if (ocrEditForm) ocrEditForm.classList.add('hidden');
     showToast('Plate Recognized', `${recognizedPlate} (${confidenceScore})`, 'success');
   } else {
-    updateHSRPDisplay(state.entryWizard.plate);
-    showToast('Manual Entry Ready', 'Could not detect plate clearly. You can click Edit to change plate number.', 'info');
+    // OCR failed to detect plate -> Open directly to enter details
+    state.entryWizard.plate = '';
+    state.entryWizard.isManualEntry = true;
+    state.entryWizard.ocrConfidence = null;
+    updateHSRPDisplay('', 'failed');
+
+    const ocrEditForm = document.getElementById('ocrEditForm');
+    const inputEditPlate = document.getElementById('inputEditOcrPlate');
+    const ocrPromptMsg = document.getElementById('ocrPromptMsg');
+
+    if (ocrEditForm) {
+      ocrEditForm.classList.remove('hidden');
+    }
+    if (ocrPromptMsg) {
+      ocrPromptMsg.innerHTML = '<i data-lucide="alert-circle" class="w-3.5 h-3.5 flex-shrink-0"></i><span>Plate OCR not detected. Please enter vehicle registration number:</span>';
+      ocrPromptMsg.className = 'text-[11px] text-amber-400 font-medium flex items-center space-x-1.5';
+    }
+    if (inputEditPlate) {
+      inputEditPlate.value = '';
+      inputEditPlate.placeholder = 'e.g. MH 12 AB 1234';
+      inputEditPlate.focus();
+    }
+    initIcons();
+    showToast('Plate Not Detected', 'OCR could not detect plate. Direct manual entry opened.', 'warning');
   }
 }
 
-function updateHSRPDisplay(plate) {
-  const display = plate.replace(/\s+/g, '');
-  const formatted = display.length > 4 ? `${display.substring(0, 2)} ${display.substring(2, 4)} ${display.substring(4, display.length - 4)} ${display.substring(display.length - 4)}` : display;
+function updateHSRPDisplay(plate, badgeType) {
+  const display = (plate || '').replace(/\s+/g, '');
   const el = document.getElementById('plateNumberDisplay');
-  if (el) el.textContent = formatted.trim();
-
   const confBadge = document.getElementById('ocrConfidenceBadge');
-  if (confBadge) confBadge.textContent = `${state.entryWizard.ocrConfidence || '96%'} confidence`;
+
+  if (display) {
+    const formatted = display.length > 4 
+      ? `${display.substring(0, 2)} ${display.substring(2, 4)} ${display.substring(4, display.length - 4)} ${display.substring(display.length - 4)}` 
+      : display;
+    if (el) {
+      el.textContent = formatted.trim();
+      el.classList.remove('opacity-50');
+    }
+  } else {
+    if (el) {
+      el.textContent = 'ENTER PLATE';
+      el.classList.add('opacity-50');
+    }
+  }
+
+  if (confBadge) {
+    if (badgeType === 'manual' || state.entryWizard.isManualEntry) {
+      confBadge.textContent = 'Manually Entered';
+      confBadge.className = 'text-blue-400 font-bold text-[11px] bg-blue-500/10 px-2 py-0.5 rounded-full border border-blue-500/20';
+    } else if (badgeType === 'failed' || (!display && !state.entryWizard.plate)) {
+      confBadge.textContent = 'Not Detected • Enter Manually';
+      confBadge.className = 'text-amber-400 font-bold text-[11px] bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20';
+    } else {
+      confBadge.textContent = `${state.entryWizard.ocrConfidence || '95%'} confidence`;
+      confBadge.className = 'text-emerald-400 font-bold text-[11px] bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20';
+    }
+  }
 }
 
 async function lookupRtoVehicle(plate) {
+  if (!plate) return;
   try {
     const res = await fetch(`/api/vehicles/lookup/${plate}`);
     const data = await res.json();
     if (data.success && data.vehicle) {
-      const v = data.vehicle;
+      const v = data.vehicle.data || data.vehicle;
       if (document.getElementById('entryMakeModel')) document.getElementById('entryMakeModel').value = v.make_model || v.makeModel || 'Standard Vehicle';
       if (document.getElementById('entryFuelType')) document.getElementById('entryFuelType').value = v.fuel_type || v.fuelType || 'Petrol';
-      if (document.getElementById('entryRegState')) document.getElementById('entryRegState').value = v.registration_state || 'Maharashtra';
+      if (document.getElementById('entryRegState')) document.getElementById('entryRegState').value = v.registration_state || v.registrationState || 'Maharashtra';
       if (document.getElementById('entryVehicleCategory')) document.getElementById('entryVehicleCategory').value = v.category || '4W';
       state.entryWizard.category = v.category || '4W';
     }

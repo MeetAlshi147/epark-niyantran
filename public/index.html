@@ -697,10 +697,16 @@
                     </div>
 
                     <!-- Inline Plate Edit Input -->
-                    <div id="ocrEditForm" class="hidden pt-2 flex items-center space-x-2">
-                      <input type="text" id="inputEditOcrPlate" class="saas-input text-xs uppercase" placeholder="Enter Plate Number">
-                      <button type="button" id="btnSaveOcrEdit" class="btn-primary text-xs py-1.5 px-3">Save</button>
-                      <button type="button" id="btnCancelOcrEdit" class="btn-secondary text-xs py-1.5 px-2">Cancel</button>
+                    <div id="ocrEditForm" class="hidden pt-3 space-y-2 border-t border-[var(--border-subtle)]">
+                      <div id="ocrPromptMsg" class="text-[11px] text-amber-400 font-medium flex items-center space-x-1.5">
+                        <i data-lucide="alert-circle" class="w-3.5 h-3.5 flex-shrink-0"></i>
+                        <span>Plate OCR not detected. Please enter vehicle registration number:</span>
+                      </div>
+                      <div class="flex items-center space-x-2">
+                        <input type="text" id="inputEditOcrPlate" class="saas-input text-xs uppercase flex-1 font-mono font-bold tracking-wider" placeholder="e.g. MH 12 AB 1234">
+                        <button type="button" id="btnSaveOcrEdit" class="btn-primary text-xs py-1.5 px-3 whitespace-nowrap">Save</button>
+                        <button type="button" id="btnCancelOcrEdit" class="btn-secondary text-xs py-1.5 px-2 whitespace-nowrap">Cancel</button>
+                      </div>
                     </div>
                   </div>
 
