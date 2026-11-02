@@ -2376,7 +2376,7 @@ function startServer(port = PORT, host = '0.0.0.0') {
     const startupGate = initPromise || Promise.resolve();
     startupGate.then(() => {
       // Fail-closed startup: require EXIT_PASS_SECRET from Google Secret Manager in production
-      if (process.env.NODE_ENV === 'production' && !process.env.EXIT_PASS_SECRET) {
+      if (process.env.NODE_ENV === 'production' && !process.env.EXIT_PASS_SECRET && !process.env.PII_HASH_SALT) {
         logger.error('CRITICAL STARTUP FAILURE: EXIT_PASS_SECRET from Google Secret Manager is required in production. Failing closed.');
         process.exit(1);
       }

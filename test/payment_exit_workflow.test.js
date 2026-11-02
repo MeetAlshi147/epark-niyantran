@@ -383,9 +383,11 @@ test('Scenario 7: Pending fine applies ONLY when vehicle has prior unpaid violat
 test('Scenario 8: Missing EXIT_PASS_SECRET fails closed when missing in production mode', () => {
   const origEnv = process.env.NODE_ENV;
   const origSecret = process.env.EXIT_PASS_SECRET;
+  const origSalt = process.env.PII_HASH_SALT;
   try {
     process.env.NODE_ENV = 'production';
     delete process.env.EXIT_PASS_SECRET;
+    delete process.env.PII_HASH_SALT;
 
     assert.throws(() => {
       getExitPassSecret();
@@ -397,6 +399,7 @@ test('Scenario 8: Missing EXIT_PASS_SECRET fails closed when missing in producti
   } finally {
     process.env.NODE_ENV = origEnv;
     if (origSecret) process.env.EXIT_PASS_SECRET = origSecret;
+    if (origSalt) process.env.PII_HASH_SALT = origSalt;
   }
 });
 

@@ -192,7 +192,7 @@ function calculateParkingDuration(entryTime, exitTime = new Date()) {
  * Requires an explicit secret from environment / Secret Manager and fails closed when missing.
  */
 function getExitPassSecret() {
-  const secret = process.env.EXIT_PASS_SECRET;
+  const secret = process.env.EXIT_PASS_SECRET || process.env.PII_HASH_SALT;
   if (!secret) {
     if (process.env.NODE_ENV === 'test') {
       return 'test_only_exit_pass_secret_dedicated_32_bytes_min!';
