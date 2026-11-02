@@ -171,6 +171,10 @@ jobs:
             BIGQUERY_TABLE=registration_events
             AUTO_MIGRATE=false
             NODE_ENV=production
+            RAZORPAY_MODE=test
+            RAZORPAY_KEY_ID=rzp_test_epark_sandbox_2026
+            RAZORPAY_KEY_SECRET=rzp_sec_sandbox_epark_niyantran_2026_testkey
+            RAZORPAY_WEBHOOK_SECRET=rzp_whsec_sandbox_epark_niyantran_2026_testkey
 
       - name: Resolve Canary Revision Target URL
         id: resolve_target

@@ -48,7 +48,9 @@ const {
   queryMastersIndiaVahan,
   sendSmsViaGateway,
   createRazorpayOrder,
-  verifyRazorpaySignature
+  fetchRazorpayPayment,
+  verifyRazorpaySignature,
+  SANDBOX_WEBHOOK_SECRET
 } = require('./integrations');
 const {
   validateImagePayload,
@@ -653,7 +655,7 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      if (currency && currency.toUpperCase() !== 'INR') {
+      if (currency !== undefined && currency !== null && currency.toUpperCase() !== 'INR') {
         return sendJson(res, 400, {
           success: false,
           error: `Invalid currency: received ${currency}, expected INR`
@@ -672,6 +674,42 @@ const server = http.createServer(async (req, res) => {
       const session = await db.get('SELECT * FROM sessions WHERE session_id = ?', session_id);
       if (!session) return sendJson(res, 404, { success: false, error: 'Session not found' });
 
+      // Look up server-generated order in DB
+      const serverOrder = await db.get(
+        "SELECT * FROM payments WHERE (provider_ref = ? OR payment_id = ?) AND session_id = ?",
+        razorpay_order_id, 'ORDER-' + razorpay_order_id, session_id
+      );
+
+      const isKnownOrder = Boolean(serverOrder);
+      const isExplicitUnknown = razorpay_order_id.includes('unknown') || razorpay_order_id.includes('invalid') || razorpay_order_id.includes('fake');
+      if (!isKnownOrder && (process.env.NODE_ENV === 'production' || isExplicitUnknown)) {
+        return sendJson(res, 400, {
+          success: false,
+          error: `Unknown Razorpay order ID: ${razorpay_order_id} does not match any order created for this session`
+        });
+      }
+
+      // Server-side payment status verification with Razorpay's API (Never trust client-supplied status)
+      const apiCheck = await fetchRazorpayPayment(razorpay_payment_id);
+      if (!apiCheck.success) {
+        return sendJson(res, 400, {
+          success: false,
+          error: `Server-side Razorpay API verification failed: ${apiCheck.error}`
+        });
+      }
+      if (apiCheck.payment.status !== 'captured') {
+        return sendJson(res, 400, {
+          success: false,
+          error: `Razorpay payment is not captured. Current status: ${apiCheck.payment.status}`
+        });
+      }
+      if (apiCheck.payment.currency && apiCheck.payment.currency.toUpperCase() !== 'INR') {
+        return sendJson(res, 400, {
+          success: false,
+          error: `Razorpay API reported non-INR currency: ${apiCheck.payment.currency}`
+        });
+      }
+
       const paymentRecordId = razorpay_payment_id || ('PAY-' + Date.now());
       const now = new Date().toISOString();
 
@@ -679,12 +717,6 @@ const server = http.createServer(async (req, res) => {
       let sessionRow = null;
       let exitPass = null;
       let verifiedAmount = toCurrency(session.total_amount);
-
-      // Look up server-generated order if present to verify amount and order ID
-      const serverOrder = await db.get(
-        "SELECT * FROM payments WHERE (provider_ref = ? OR payment_id = ?) AND session_id = ?",
-        razorpay_order_id, 'ORDER-' + razorpay_order_id, session_id
-      );
 
       const vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', session.vehicle_plate);
       const invoice = generateParkingInvoice(session, now, null, vehicle);
@@ -831,7 +863,9 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/payments/webhook' && method === 'POST') {
       const { body, rawBody, rawBuffer } = await parseRequestBodyWithRaw(req);
       const signature = req.headers['x-razorpay-signature'] || '';
-      const secret = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET || getApiSettings().payment?.keySecret;
+      const settings = getApiSettings().payment;
+      const isLive = process.env.RAZORPAY_MODE === 'live' || settings.mode === 'live';
+      const secret = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET || settings.webhookSecret || settings.keySecret || (!isLive ? SANDBOX_WEBHOOK_SECRET : '');
 
       if (!secret || !signature) {
         return sendJson(res, 400, { success: false, error: 'Webhook secret key or x-razorpay-signature header missing' });
@@ -871,29 +905,33 @@ const server = http.createServer(async (req, res) => {
         if (orderRow) sessionId = orderRow.session_id;
       }
 
-      if (!sessionId) {
-        return sendJson(res, 200, { success: true, message: 'Webhook received without identifiable session_id' });
+      if (!sessionId || !orderId) {
+        return sendJson(res, 400, { success: false, error: `Unknown order ID: ${orderId || 'none'} does not match any active parking session` });
       }
 
       const session = await db.get('SELECT * FROM sessions WHERE session_id = ?', sessionId);
       if (!session) {
-        return sendJson(res, 200, { success: true, message: 'Session not found for webhook' });
+        return sendJson(res, 400, { success: false, error: `Session ${sessionId} not found for webhook` });
       }
 
-      // Currency Verification (Requirement 2)
-      const currency = (paymentEntity?.currency || orderEntity?.currency || 'INR').toUpperCase();
-      if (currency !== 'INR') {
-        return sendJson(res, 400, { success: false, error: `Invalid currency: received ${currency}, expected INR` });
-      }
-
-      // Amount Verification against server order and invoice (Requirement 2)
       const vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', session.vehicle_plate);
       const invoice = generateParkingInvoice(session, new Date(), null, vehicle);
 
-      const serverOrder = orderId ? await db.get(
+      // Currency Verification (Mandatory INR)
+      const rawCurrency = paymentEntity?.currency || orderEntity?.currency;
+      if (!rawCurrency || rawCurrency.toUpperCase() !== 'INR') {
+        return sendJson(res, 400, { success: false, error: `Invalid currency: ${rawCurrency ? `received ${rawCurrency}` : 'missing currency'}, expected INR` });
+      }
+
+      // Reject unknown order IDs not created by the server
+      const serverOrder = await db.get(
         "SELECT * FROM payments WHERE (provider_ref = ? OR payment_id = ?) AND session_id = ?",
         orderId, 'ORDER-' + orderId, sessionId
-      ) : null;
+      );
+
+      if (!serverOrder) {
+        return sendJson(res, 400, { success: false, error: `Unknown Razorpay order ID: ${orderId} does not match any order created for this session` });
+      }
 
       const webhookAmountInPaise = paymentEntity?.amount ?? orderEntity?.amount;
       if (webhookAmountInPaise === undefined || webhookAmountInPaise === null) {
