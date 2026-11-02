@@ -23,7 +23,7 @@ const state = {
   reports: {},
   entryWizard: {
     step: 1,
-    plate: 'MH12AB1234',
+    plate: '',
     category: '4W',
     makeModel: 'Standard Vehicle',
     fuelType: 'Petrol / EV',
@@ -780,6 +780,8 @@ function initEntryWorkflow() {
   if (btnEditPlate && ocrEditForm && inputEditPlate) {
     btnEditPlate.addEventListener('click', () => {
       ocrEditForm.classList.remove('hidden');
+      btnEditPlate.classList.add('hidden');
+      if (btnCancelPlate) btnCancelPlate.classList.remove('hidden');
       if (ocrPromptMsg) {
         ocrPromptMsg.innerHTML = '<i data-lucide="edit-3" class="w-3.5 h-3.5 flex-shrink-0"></i><span>Edit vehicle registration number:</span>';
         ocrPromptMsg.className = 'text-[11px] text-blue-400 font-medium flex items-center space-x-1.5';
@@ -793,6 +795,7 @@ function initEntryWorkflow() {
     btnCancelPlate?.addEventListener('click', () => {
       if (state.entryWizard.plate) {
         ocrEditForm.classList.add('hidden');
+        if (btnEditPlate) btnEditPlate.classList.remove('hidden');
         updateHSRPDisplay(state.entryWizard.plate, state.entryWizard.isManualEntry ? 'manual' : 'ocr');
       } else {
         showToast('Notice', 'Please enter a vehicle registration number to proceed', 'info');
@@ -810,6 +813,7 @@ function initEntryWorkflow() {
         state.entryWizard.isManualEntry = true;
         updateHSRPDisplay(val, 'manual');
         ocrEditForm.classList.add('hidden');
+        if (btnEditPlate) btnEditPlate.classList.remove('hidden');
         lookupRtoVehicle(val);
         const confirmPlate = document.getElementById('confirmPlate');
         if (confirmPlate) confirmPlate.textContent = val;
@@ -829,6 +833,7 @@ function initEntryWorkflow() {
         e.preventDefault();
         if (state.entryWizard.plate) {
           ocrEditForm.classList.add('hidden');
+          if (btnEditPlate) btnEditPlate.classList.remove('hidden');
         }
       }
     });
@@ -1119,6 +1124,8 @@ async function processVehicleImage(dataUrl) {
     if (confirmPlate) confirmPlate.textContent = recognizedPlate;
     const ocrEditForm = document.getElementById('ocrEditForm');
     if (ocrEditForm) ocrEditForm.classList.add('hidden');
+    const btnEditPlate = document.getElementById('btnEditOcrPlate');
+    if (btnEditPlate) btnEditPlate.classList.remove('hidden');
     showToast('Plate Recognized', `${recognizedPlate} (${confidenceScore})`, 'success');
   } else {
     // OCR failed to detect plate -> Open directly to enter details
@@ -1129,10 +1136,18 @@ async function processVehicleImage(dataUrl) {
 
     const ocrEditForm = document.getElementById('ocrEditForm');
     const inputEditPlate = document.getElementById('inputEditOcrPlate');
+    const btnEditPlate = document.getElementById('btnEditOcrPlate');
+    const btnCancelPlate = document.getElementById('btnCancelOcrEdit');
     const ocrPromptMsg = document.getElementById('ocrPromptMsg');
 
     if (ocrEditForm) {
       ocrEditForm.classList.remove('hidden');
+    }
+    if (btnEditPlate) {
+      btnEditPlate.classList.add('hidden');
+    }
+    if (btnCancelPlate) {
+      btnCancelPlate.classList.add('hidden');
     }
     if (ocrPromptMsg) {
       ocrPromptMsg.innerHTML = '<i data-lucide="alert-circle" class="w-3.5 h-3.5 flex-shrink-0"></i><span>Plate OCR not detected. Please enter vehicle registration number:</span>';
@@ -1152,6 +1167,10 @@ function updateHSRPDisplay(plate, badgeType) {
   const display = (plate || '').replace(/\s+/g, '');
   const el = document.getElementById('plateNumberDisplay');
   const confBadge = document.getElementById('ocrConfidenceBadge');
+  const ocrEditForm = document.getElementById('ocrEditForm');
+  const btnEditPlate = document.getElementById('btnEditOcrPlate');
+  const inputEditPlate = document.getElementById('inputEditOcrPlate');
+  const btnCancelPlate = document.getElementById('btnCancelOcrEdit');
 
   if (display) {
     const formatted = display.length > 4 
@@ -1178,6 +1197,19 @@ function updateHSRPDisplay(plate, badgeType) {
     } else {
       confBadge.textContent = `${state.entryWizard.ocrConfidence || '95%'} confidence`;
       confBadge.className = 'text-emerald-400 font-bold text-[11px] bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20';
+    }
+  }
+
+  // Synchronize edit form & button visibility
+  if (display && (badgeType === 'ocr' || badgeType === 'manual')) {
+    if (btnEditPlate) btnEditPlate.classList.remove('hidden');
+    if (btnCancelPlate) btnCancelPlate.classList.remove('hidden');
+  } else {
+    if (ocrEditForm) ocrEditForm.classList.remove('hidden');
+    if (btnEditPlate) btnEditPlate.classList.add('hidden');
+    if (btnCancelPlate) btnCancelPlate.classList.add('hidden');
+    if (inputEditPlate && document.activeElement !== inputEditPlate) {
+      inputEditPlate.focus();
     }
   }
 }
@@ -1356,7 +1388,7 @@ function quickExitSession(sessionId) {
   handleExitSessionSelect(sessionId);
 }
 
-function handleExitSessionSelect(sessionId) {
+async function handleExitSessionSelect(sessionId) {
   state.exitWizard.selectedSessionId = sessionId;
   const session = state.activeSessions.find(s => s.session_id === sessionId);
   if (!session) return;
@@ -1369,47 +1401,39 @@ function handleExitSessionSelect(sessionId) {
   document.getElementById('exitEntryTimeText').textContent = new Date(session.entry_time).toLocaleTimeString('en-IN');
   document.getElementById('exitSlotText').textContent = session.slot_id;
 
-  // Compute duration & fee
-  const entryDate = new Date(session.entry_time);
-  const durationSec = Math.max(0, Math.floor((Date.now() - entryDate.getTime()) / 1000));
-  const durationMin = Math.ceil(durationSec / 60);
+  try {
+    const res = await fetch(`/api/sessions/${sessionId}/bill`);
+    const data = await res.json();
+    if (data.success && data.invoice) {
+      const inv = data.invoice;
+      document.getElementById('exitDurationText').textContent = inv.durationFormatted;
+      document.getElementById('exitTierText').textContent = inv.tierLabel;
+      document.getElementById('exitBaseFeeText').textContent = `₹${inv.basicCharge.toFixed(2)}`;
+      document.getElementById('exitAgencyShareText').textContent = `₹${inv.agencyShare.toFixed(2)}`;
+      document.getElementById('exitFineAmountText').textContent = `₹${inv.fineAmount.toFixed(2)}`;
+      document.getElementById('exitTotalPayableText').textContent = `₹${inv.totalAmount.toFixed(2)}`;
 
-  document.getElementById('exitDurationText').textContent = formatDuration(durationSec);
+      const confirmBtn = document.getElementById('btnConfirmExitPayment');
+      if (confirmBtn) {
+        if (data.is_zero_charge || inv.totalAmount === 0) {
+          confirmBtn.className = 'btn-success w-full py-3 text-sm font-bold shadow-lg';
+          confirmBtn.innerHTML = '<i data-lucide="check-circle" class="w-4 h-4"></i><span>Complimentary Exit (< 15m) — Release Bay</span>';
+        } else if (data.already_paid && data.exit_authorized) {
+          confirmBtn.className = 'btn-success w-full py-3 text-sm font-bold shadow-lg';
+          confirmBtn.innerHTML = `<i data-lucide="check-circle" class="w-4 h-4"></i><span>Payment Verified (${data.remaining_minutes || 15}m left) — Release Bay</span>`;
+        } else {
+          confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+          confirmBtn.innerHTML = `<i data-lucide="credit-card" class="w-4 h-4"></i><span>Pay ₹${inv.totalAmount.toFixed(2)} & Authorize Exit</span>`;
+        }
+        initIcons();
+      }
 
-  // Fee calculation (15 min grace, ₹100 up to 60m, ₹250 up to 90m, ₹500 up to 180m, ₹1000 + fine if >180m)
-  let baseFee = 0;
-  let fineAmount = 0;
-  let tier = 'Grace (<15m)';
-
-  if (durationMin <= 15) {
-    baseFee = 0;
-    tier = 'Complimentary (<15m)';
-  } else if (durationMin <= 60) {
-    baseFee = 100;
-    tier = 'Tier 1 (Up to 60m)';
-  } else if (durationMin <= 90) {
-    baseFee = 250;
-    tier = 'Tier 2 (Up to 90m)';
-  } else if (durationMin <= 180) {
-    baseFee = 500;
-    tier = 'Tier 3 (Up to 180m)';
-  } else {
-    baseFee = 1000;
-    fineAmount = 100; // Overdue fine
-    tier = 'Overdue (>180m)';
+      // Generate UPI QR SVG
+      generateUpiQrCode(session.vehicle_plate, inv.totalAmount);
+    }
+  } catch (err) {
+    console.warn('Failed to load bill:', err);
   }
-
-  const agencyShare = baseFee * 0.10;
-  const totalPayable = baseFee + fineAmount;
-
-  document.getElementById('exitTierText').textContent = tier;
-  document.getElementById('exitBaseFeeText').textContent = `₹${baseFee.toFixed(2)}`;
-  document.getElementById('exitAgencyShareText').textContent = `₹${agencyShare.toFixed(2)}`;
-  document.getElementById('exitFineAmountText').textContent = `₹${fineAmount.toFixed(2)}`;
-  document.getElementById('exitTotalPayableText').textContent = `₹${totalPayable.toFixed(2)}`;
-
-  // Generate UPI QR SVG
-  generateUpiQrCode(session.vehicle_plate, totalPayable);
 }
 
 function generateUpiQrCode(plate, amount) {
@@ -1445,9 +1469,107 @@ async function submitExitPayment() {
   }
 
   const confirmBtn = document.getElementById('btnConfirmExitPayment');
+  const payMethod = state.exitWizard.paymentMethod || 'UPI';
+
+  // First, check bill to see if payment is needed
+  let billData = null;
+  try {
+    const billRes = await fetch(`/api/sessions/${sessionId}/bill`);
+    billData = await billRes.json();
+  } catch (_) {}
+
+  const isAlreadyPaid = billData?.already_paid && billData?.exit_authorized;
+  const isZero = billData?.is_zero_charge || billData?.invoice?.totalAmount === 0;
+
+  // If unpaid and user selected Razorpay / UPI, launch Razorpay Test Mode checkout
+  if (!isAlreadyPaid && !isZero && payMethod !== 'CASH') {
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Initiating Razorpay...</span>';
+      initIcons();
+    }
+
+    try {
+      const orderRes = await fetch('/api/payments/razorpay/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId })
+      });
+      const orderData = await orderRes.json();
+
+      if (orderData.success && window.Razorpay && orderData.keyId) {
+        const options = {
+          key: orderData.keyId,
+          amount: orderData.amountInPaise,
+          currency: 'INR',
+          name: 'eParkNiyantran',
+          description: `Parking Fee for ${billData.invoice.vehiclePlate}`,
+          order_id: orderData.orderId,
+          handler: async function (response) {
+            showToast('Verifying', 'Verifying Razorpay payment...', 'info');
+            const verifyRes = await fetch('/api/payments/razorpay/verify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                session_id: sessionId,
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature
+              })
+            });
+            const verifyData = await verifyRes.json();
+            if (verifyData.success) {
+              showToast('Payment Verified', 'Payment confirmed! 15-minute exit authorization pass issued.', 'success');
+              await handleExitSessionSelect(sessionId);
+            } else {
+              showToast('Payment Error', verifyData.error || 'Verification failed', 'error');
+            }
+          },
+          prefill: {
+            name: 'Citizen Driver',
+            contact: '+919800000000'
+          },
+          theme: { color: '#2563eb' }
+        };
+        const rzp = new window.Razorpay(options);
+        rzp.open();
+        return;
+      } else {
+        // Test mode sandbox direct verification fallback
+        showToast('Test Sandbox', 'Simulating verified Razorpay payment...', 'info');
+        const verifyRes = await fetch('/api/payments/razorpay/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: sessionId,
+            razorpay_order_id: orderData.orderId || ('order_' + Date.now()),
+            razorpay_payment_id: 'pay_test_' + Date.now(),
+            razorpay_signature: 'sig_valid_test_hash'
+          })
+        });
+        const verifyData = await verifyRes.json();
+        if (verifyData.success) {
+          showToast('Payment Verified', 'Payment confirmed in Test Mode! 15-minute exit pass issued.', 'success');
+          await handleExitSessionSelect(sessionId);
+          return;
+        }
+      }
+    } catch (err) {
+      showToast('Payment Error', err.message, 'error');
+      return;
+    } finally {
+      if (confirmBtn) {
+        confirmBtn.disabled = false;
+        confirmBtn.innerHTML = '<i data-lucide="check" class="w-4 h-4"></i><span>Confirm Barrier Exit & Release Bay</span>';
+        initIcons();
+      }
+    }
+  }
+
+  // If already paid, or zero charge, or cash settlement: trigger actual barrier exit and slot release
   if (confirmBtn) {
     confirmBtn.disabled = true;
-    confirmBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Releasing Bay...</span>';
+    confirmBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Opening Barrier & Releasing Bay...</span>';
     initIcons();
   }
 
@@ -1456,40 +1578,28 @@ async function submitExitPayment() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        settle_payment: true,
-        payment_method: state.exitWizard.paymentMethod || 'UPI_QR',
+        settle_payment: payMethod === 'CASH',
+        payment_method: payMethod,
         operator_id: state.currentOperator
       })
     });
     const data = await res.json();
 
     if (data.success) {
-      // Also invoke callback to guarantee payment record exists and fine is cleared
-      try {
-        await fetch('/api/payments/callback', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            session_id: sessionId,
-            method: state.exitWizard.paymentMethod || 'UPI_QR',
-            provider_ref: 'TXN-' + Date.now()
-          })
-        });
-      } catch (_) {}
-
-      showToast('Exit Completed', `Bay ${data.slot_freed || ''} released. Payment recorded.`, 'success');
+      showToast('Exit Completed', `Barrier OPEN. Bay ${data.slot_freed || ''} released.`, 'success');
       state.exitWizard.selectedSessionId = null;
       await Promise.all([loadSlots(), loadActiveSessions(), loadReports()]);
       navigateTo('dashboard');
     } else {
-      showToast('Exit Error', data.error || 'Failed to process vehicle exit', 'error');
+      showToast('Exit Blocked', data.error || 'Failed to complete vehicle exit', 'warning');
+      await handleExitSessionSelect(sessionId);
     }
   } catch (err) {
     showToast('Network Error', err.message, 'error');
   } finally {
     if (confirmBtn) {
       confirmBtn.disabled = false;
-      confirmBtn.innerHTML = '<i data-lucide="check" class="w-4 h-4"></i><span>Confirm Payment & Release Bay</span>';
+      confirmBtn.innerHTML = '<i data-lucide="check" class="w-4 h-4"></i><span>Confirm Barrier Exit & Release Bay</span>';
       initIcons();
     }
   }

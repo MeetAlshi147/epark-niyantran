@@ -262,11 +262,21 @@ test('Payment Verification: concurrent verification requests cannot double-compl
   const smsCount = await db.get("SELECT COUNT(*) as cnt FROM notifications WHERE session_id = ? AND message_type = 'PAYMENT_RECEIPT'", testSessionId);
   assert.strictEqual(parseInt(smsCount.cnt, 10), 1, 'Only one payment receipt SMS must be sent');
 
-  // Verify session status is COMPLETED
+  // Verify session status is PAID and slot is NOT yet released upon payment (Mandatory Adjustment #2)
   const sessRow = await db.get('SELECT status FROM sessions WHERE session_id = ?', testSessionId);
-  assert.strictEqual(sessRow.status, 'COMPLETED');
+  assert.strictEqual(sessRow.status, 'PAID');
+  const slotOccupied = await db.get('SELECT is_occupied FROM slots WHERE slot_id = ?', '4W-02');
+  assert.strictEqual(slotOccupied.is_occupied, 1, 'Slot must remain occupied after payment until barrier exit');
+
+  // Verify vehicle exit endpoint validates payment, completes session, and frees slot
+  const exitRes = await makeRequest('POST', `/api/sessions/${testSessionId}/exit`, {});
+  assert.strictEqual(exitRes.statusCode, 200);
+  assert.strictEqual(exitRes.body.status, 'COMPLETED');
+  const slotFreed = await db.get('SELECT is_occupied FROM slots WHERE slot_id = ?', '4W-02');
+  assert.strictEqual(slotFreed.is_occupied, 0, 'Slot must be released only upon exit');
 
   // Clean up
+  await db.run('DELETE FROM evidence WHERE session_id = ?', testSessionId);
   await db.run('DELETE FROM notifications WHERE session_id = ?', testSessionId);
   await db.run('DELETE FROM payments WHERE session_id = ?', testSessionId);
   await db.run('DELETE FROM sessions WHERE session_id = ?', testSessionId);

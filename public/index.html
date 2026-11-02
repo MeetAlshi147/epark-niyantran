@@ -673,7 +673,7 @@
                   <div class="p-4 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-2">
                     <div class="flex items-center justify-between text-xs">
                       <span class="text-[var(--text-muted)] font-medium">Extracted Plate:</span>
-                      <span id="ocrConfidenceBadge" class="text-emerald-400 font-bold text-[11px] bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">98% confidence</span>
+                      <span id="ocrConfidenceBadge" class="text-amber-400 font-bold text-[11px] bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">Not Detected • Enter Manually</span>
                     </div>
 
                     <div class="flex items-center justify-center py-2">
@@ -682,30 +682,30 @@
                           <div class="chakra"></div>
                           <span>IND</span>
                         </div>
-                        <div id="plateNumberDisplay" class="plate-number-text">MH 12 AB 1234</div>
+                        <div id="plateNumberDisplay" class="plate-number-text opacity-70">ENTER PLATE</div>
                       </div>
                     </div>
 
                     <div class="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)]">
-                      <button type="button" id="btnEditOcrPlate" class="text-xs text-blue-400 hover:text-blue-300 font-semibold flex items-center space-x-1">
+                      <button type="button" id="btnEditOcrPlate" class="text-xs text-blue-400 hover:text-blue-300 font-semibold flex items-center space-x-1 hidden">
                         <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
                         <span>Edit Plate Number</span>
                       </button>
-                      <button type="button" id="btnRunTesseract" class="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+                      <button type="button" id="btnRunTesseract" class="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] ml-auto">
                         Re-scan OCR
                       </button>
                     </div>
 
-                    <!-- Inline Plate Edit Input -->
-                    <div id="ocrEditForm" class="hidden pt-3 space-y-2 border-t border-[var(--border-subtle)]">
+                    <!-- Inline Plate Edit Input (Open directly when OCR not detected) -->
+                    <div id="ocrEditForm" class="pt-3 space-y-2 border-t border-[var(--border-subtle)]">
                       <div id="ocrPromptMsg" class="text-[11px] text-amber-400 font-medium flex items-center space-x-1.5">
                         <i data-lucide="alert-circle" class="w-3.5 h-3.5 flex-shrink-0"></i>
                         <span>Plate OCR not detected. Please enter vehicle registration number:</span>
                       </div>
                       <div class="flex items-center space-x-2">
-                        <input type="text" id="inputEditOcrPlate" class="saas-input text-xs uppercase flex-1 font-mono font-bold tracking-wider" placeholder="e.g. MH 12 AB 1234">
+                        <input type="text" id="inputEditOcrPlate" class="saas-input text-xs uppercase flex-1 font-mono font-bold tracking-wider" placeholder="e.g. MH 12 AB 1234" autofocus>
                         <button type="button" id="btnSaveOcrEdit" class="btn-primary text-xs py-1.5 px-3 whitespace-nowrap">Save</button>
-                        <button type="button" id="btnCancelOcrEdit" class="btn-secondary text-xs py-1.5 px-2 whitespace-nowrap">Cancel</button>
+                        <button type="button" id="btnCancelOcrEdit" class="btn-secondary text-xs py-1.5 px-2 whitespace-nowrap hidden">Cancel</button>
                       </div>
                     </div>
                   </div>

@@ -1,3 +1,5 @@
+const crypto = require('crypto');
+
 /**
  * Smart Parking Management System - Billing & Tariff Engine
  * Implements Section 8 of the Implementation Plan and College Parking System Flow.
@@ -72,6 +74,8 @@ function calculateParkingCharge(durationSeconds, hasPendingFine = false, vehicle
     facilityShare,
     appliesBan,
     banDays,
+    proposedBan: appliesBan,
+    isBanEnforced: false, // Non-enforced flag pending legal/policy authorization
     tariffVersion: tariff.version
   };
 }
@@ -156,11 +160,148 @@ function toCurrency(amount) {
   return fromPaise(toPaise(amount));
 }
 
+/**
+ * Calculate duration in integer seconds from start time to end time
+ * Ensures strictly non-negative integer seconds.
+ */
+function calculateParkingDuration(entryTime, exitTime = new Date()) {
+  if (!entryTime) return 0;
+  const start = new Date(entryTime).getTime();
+  const end = new Date(exitTime).getTime();
+  if (isNaN(start) || isNaN(end)) return 0;
+  return Math.max(0, Math.floor((end - start) / 1000));
+}
+
+/**
+ * Generate a complete, immutable parking invoice with flat slab pricing,
+ * pending fine separation, 10% agency fee, and free grace period awareness.
+ */
+function generateParkingInvoice(session, currentTime = new Date(), customTariff = DEFAULT_TARIFF, vehicle = null) {
+  if (!session) throw new Error('Session is required to generate parking invoice');
+  const durationSeconds = calculateParkingDuration(session.entry_time, currentTime);
+  const hasPendingFine = Boolean((vehicle && vehicle.has_pending_fine) || session.has_pending_fine);
+  const category = session.category || (vehicle && vehicle.category) || '4W';
+  const billing = calculateParkingCharge(durationSeconds, hasPendingFine, category, customTariff);
+
+  // Pending fines apply ONLY if vehicle has an existing unpaid violation, not because payment is pending
+  const fineAmount = hasPendingFine ? toCurrency(billing.basicCharge - billing.rawStandardCharge > 0 ? (billing.basicCharge - billing.rawStandardCharge) : 50) : 0;
+  const totalAmount = toCurrency(billing.basicCharge);
+
+  return {
+    sessionId: session.session_id,
+    vehiclePlate: session.vehicle_plate,
+    slotId: session.slot_id,
+    category,
+    entryTime: session.entry_time,
+    calculatedAt: new Date(currentTime).toISOString(),
+    durationSeconds,
+    durationFormatted: billing.durationFormatted,
+    tierLabel: billing.tierLabel,
+    basicCharge: billing.basicCharge,
+    hasPendingFine,
+    fineAmount,
+    totalAmount,
+    totalPaise: toPaise(totalAmount),
+    agencyShare: billing.agencyShare,
+    facilityShare: billing.facilityShare,
+    appliesBan: billing.appliesBan,
+    banDays: billing.banDays,
+    proposedBan: billing.proposedBan,
+    isBanEnforced: false, // Non-enforced flag pending policy approval
+    tariffVersion: billing.tariffVersion,
+    isZeroCharge: totalAmount === 0,
+    isFreeGracePeriod: durationSeconds < (customTariff?.freeGracePeriodSeconds || 15 * 60)
+  };
+}
+
+/**
+ * Check whether the 15-minute post-payment exit authorization window is currently active.
+ */
+function checkExitAuthorizationWindow(authorizedAt, currentTime = new Date(), graceMinutes = 15) {
+  if (!authorizedAt) return { valid: false, expired: true, error: 'No authorization timestamp provided' };
+  const authTime = new Date(authorizedAt).getTime();
+  const curTime = new Date(currentTime).getTime();
+  if (isNaN(authTime) || isNaN(curTime)) return { valid: false, expired: true, error: 'Invalid timestamp' };
+
+  const graceSeconds = graceMinutes * 60;
+  const elapsedSeconds = Math.max(0, Math.floor((curTime - authTime) / 1000));
+
+  if (elapsedSeconds <= graceSeconds) {
+    return {
+      valid: true,
+      expired: false,
+      graceMinutes,
+      elapsedSeconds,
+      remainingSeconds: graceSeconds - elapsedSeconds,
+      remainingMinutes: Math.ceil((graceSeconds - elapsedSeconds) / 60)
+    };
+  }
+
+  return {
+    valid: false,
+    expired: true,
+    graceMinutes,
+    elapsedSeconds,
+    excessSeconds: elapsedSeconds - graceSeconds,
+    excessMinutes: Math.ceil((elapsedSeconds - graceSeconds) / 60)
+  };
+}
+
+/**
+ * Generate a cryptographically signed exit authorization pass
+ * Valid for 15 minutes after backend verification.
+ */
+function generateExitPass(session, paymentRecord = {}, secret = process.env.RAZORPAY_KEY_SECRET || 'epark_exit_secret_2026') {
+  const authorizedAt = paymentRecord.confirmation_timestamp || new Date().toISOString();
+  const expiresAt = new Date(new Date(authorizedAt).getTime() + 15 * 60 * 1000).toISOString();
+  const sessionId = session.session_id || session.sessionId;
+  const plate = session.vehicle_plate || session.vehiclePlate;
+  const slotId = session.slot_id || session.slotId;
+  const paidAmount = toCurrency(paymentRecord.amount || 0);
+  const paymentId = paymentRecord.payment_id || paymentRecord.paymentId || 'COMPLIMENTARY';
+
+  const payload = `${sessionId}|${plate}|${slotId}|${paidAmount}|${paymentId}|${authorizedAt}`;
+  const signature = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+
+  return {
+    passId: 'PASS-' + Date.now(),
+    sessionId,
+    vehiclePlate: plate,
+    slotId,
+    paidAmount,
+    paymentId,
+    authorizedAt,
+    expiresAt,
+    graceMinutes: 15,
+    signature
+  };
+}
+
+/**
+ * Verify integrity and validity of an exit authorization pass
+ */
+function verifyExitPass(pass, secret = process.env.RAZORPAY_KEY_SECRET || 'epark_exit_secret_2026') {
+  if (!pass || !pass.sessionId || !pass.authorizedAt || !pass.signature) {
+    return { valid: false, error: 'Malformed exit authorization pass' };
+  }
+  const payload = `${pass.sessionId}|${pass.vehiclePlate}|${pass.slotId}|${toCurrency(pass.paidAmount)}|${pass.paymentId}|${pass.authorizedAt}`;
+  const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  if (pass.signature !== expected) {
+    return { valid: false, error: 'Exit pass digital signature mismatch' };
+  }
+  return checkExitAuthorizationWindow(pass.authorizedAt, new Date(), pass.graceMinutes || 15);
+}
+
 module.exports = {
   DEFAULT_TARIFF,
+  calculateParkingDuration,
   calculateParkingCharge,
   calculateOverdueFine,
   checkFiveMinuteReminder,
+  generateParkingInvoice,
+  checkExitAuthorizationWindow,
+  generateExitPass,
+  verifyExitPass,
   formatDuration,
   toPaise,
   fromPaise,
