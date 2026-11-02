@@ -29,7 +29,7 @@ let baseUrl;
 
 function makeRequest(method, path, body = null, headers = {}) {
   return new Promise((resolve, reject) => {
-    const postData = body ? JSON.stringify(body) : '';
+    const postData = (typeof body === 'string' || Buffer.isBuffer(body)) ? body : (body ? JSON.stringify(body) : '');
     const reqHeaders = {
       'Content-Type': 'application/json',
       ...headers
@@ -538,6 +538,277 @@ test('Scenario 11: Exact Financial Reconciliation across all 5 slabs for both 4W
       }
     }
   }
+});
+
+test('Scenario 12: Webhook signature verification uses exact original raw HTTP request body bytes', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-WH-RAW-' + Date.now();
+  const plate = 'MH12RAW' + randSuffix;
+  const slotId = '4W-11';
+  const entryTime = new Date(Date.now() - 40 * 60 * 1000).toISOString(); // 40 mins (₹100)
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  // 1. Generate server order
+  const orderRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  assert.strictEqual(orderRes.statusCode, 200);
+  const orderId = orderRes.body.orderId;
+  const payId = 'pay_raw_' + Date.now();
+
+  // 2. Build raw JSON payload with non-standard formatting (newlines and spacing)
+  // If verified with JSON.stringify(), keys/formatting would mismatch. Raw byte verification succeeds!
+  const rawPayload = `{\n  "event": "payment.captured",\n  "payload": {\n    "payment": {\n      "entity": {\n        "id": "${payId}",\n        "amount": 10000,\n        "currency": "INR",\n        "order_id": "${orderId}",\n        "status": "captured",\n        "notes": {\n          "session_id": "${sessId}"\n        }\n      }\n    }\n  }\n}`;
+  const sig = crypto.createHmac('sha256', TEST_RAZORPAY_SECRET).update(rawPayload).digest('hex');
+
+  const webhookRes = await makeRequest('POST', '/api/payments/webhook', rawPayload, {
+    'x-razorpay-signature': sig
+  });
+
+  assert.strictEqual(webhookRes.statusCode, 200);
+  assert.strictEqual(webhookRes.body.success, true);
+  assert.strictEqual(webhookRes.body.reconciliation_status, 'VERIFIED');
+
+  // Verify DB state: session is now PAID
+  const sessRow = await db.get('SELECT status FROM sessions WHERE session_id = ?', sessId);
+  assert.strictEqual(sessRow.status, 'PAID');
+
+  // Clean up
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 13: Webhook payload modification / tampering in transit is strictly rejected (HTTP 400)', async () => {
+  const origPayload = JSON.stringify({
+    event: 'payment.captured',
+    payload: {
+      payment: {
+        entity: {
+          id: 'pay_tamper_' + Date.now(),
+          amount: 10000,
+          currency: 'INR',
+          order_id: 'order_orig_123'
+        }
+      }
+    }
+  });
+
+  // Valid signature for original payload
+  const validSig = crypto.createHmac('sha256', TEST_RAZORPAY_SECRET).update(origPayload).digest('hex');
+
+  // Tampered payload in transit (amount altered to 1000)
+  const tamperedPayload = JSON.stringify({
+    event: 'payment.captured',
+    payload: {
+      payment: {
+        entity: {
+          id: 'pay_tamper_' + Date.now(),
+          amount: 1000, // Tampered!
+          currency: 'INR',
+          order_id: 'order_orig_123'
+        }
+      }
+    }
+  });
+
+  const res = await makeRequest('POST', '/api/payments/webhook', tamperedPayload, {
+    'x-razorpay-signature': validSig
+  });
+
+  assert.strictEqual(res.statusCode, 400);
+  assert.strictEqual(res.body.success, false);
+  assert.match(res.body.error, /Invalid Razorpay webhook signature/);
+});
+
+test('Scenario 14: Webhook with invalid or missing signature is strictly rejected (HTTP 400)', async () => {
+  const payload = JSON.stringify({ event: 'payment.captured', payload: {} });
+
+  // Tampered signature
+  const resBadSig = await makeRequest('POST', '/api/payments/webhook', payload, {
+    'x-razorpay-signature': 'deadbeef_invalid_signature_hash_12345'
+  });
+  assert.strictEqual(resBadSig.statusCode, 400);
+  assert.strictEqual(resBadSig.body.success, false);
+
+  // Missing signature header
+  const resNoSig = await makeRequest('POST', '/api/payments/webhook', payload);
+  assert.strictEqual(resNoSig.statusCode, 400);
+  assert.strictEqual(resNoSig.body.success, false);
+});
+
+test('Scenario 15: Payment amount and currency verification against server order and invoice (HTTP 400)', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-WH-VERIF-' + Date.now();
+  const plate = 'MH12CHK' + randSuffix;
+  const slotId = '4W-12';
+  const entryTime = new Date(Date.now() - 40 * 60 * 1000).toISOString(); // 40 mins (₹100)
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  const orderRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  const orderId = orderRes.body.orderId;
+
+  // 1. Currency mismatch (USD instead of INR)
+  const usdPayload = JSON.stringify({
+    event: 'payment.captured',
+    payload: {
+      payment: {
+        entity: {
+          id: 'pay_usd_' + Date.now(),
+          amount: 10000,
+          currency: 'USD',
+          order_id: orderId,
+          notes: { session_id: sessId }
+        }
+      }
+    }
+  });
+  const usdSig = crypto.createHmac('sha256', TEST_RAZORPAY_SECRET).update(usdPayload).digest('hex');
+  const usdRes = await makeRequest('POST', '/api/payments/webhook', usdPayload, { 'x-razorpay-signature': usdSig });
+  assert.strictEqual(usdRes.statusCode, 400);
+  assert.match(usdRes.body.error, /Invalid currency: received USD, expected INR/);
+
+  // 2. Amount mismatch (Paid ₹20 instead of ₹100 due)
+  const underpayPayload = JSON.stringify({
+    event: 'payment.captured',
+    payload: {
+      payment: {
+        entity: {
+          id: 'pay_under_' + Date.now(),
+          amount: 2000, // ₹20
+          currency: 'INR',
+          order_id: orderId,
+          notes: { session_id: sessId }
+        }
+      }
+    }
+  });
+  const underpaySig = crypto.createHmac('sha256', TEST_RAZORPAY_SECRET).update(underpayPayload).digest('hex');
+  const underpayRes = await makeRequest('POST', '/api/payments/webhook', underpayPayload, { 'x-razorpay-signature': underpaySig });
+  assert.strictEqual(underpayRes.statusCode, 400);
+  assert.match(underpayRes.body.error, /Payment amount mismatch: received ₹20, expected ₹100/);
+
+  // 3. Amount mismatch on /api/payments/razorpay/verify
+  const clientPayId = 'pay_client_under_' + Date.now();
+  const verifySig = computeTestSignature(orderId, clientPayId);
+  const verifyRes = await makeRequest('POST', '/api/payments/razorpay/verify', {
+    session_id: sessId,
+    razorpay_order_id: orderId,
+    razorpay_payment_id: clientPayId,
+    razorpay_signature: verifySig,
+    amount: 20 // Attempted underpayment ₹20
+  });
+  assert.strictEqual(verifyRes.statusCode, 400);
+  assert.match(verifyRes.body.error, /Payment amount mismatch: received ₹20, expected ₹100/);
+
+  // Clean up
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 16: Duplicate and out-of-order webhook delivery cannot alter an already reconciled payment', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-WH-IDEMP-' + Date.now();
+  const plate = 'MH12IDEMP' + randSuffix;
+  const slotId = '4W-13';
+  const entryTime = new Date(Date.now() - 40 * 60 * 1000).toISOString();
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  const orderRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  const orderId = orderRes.body.orderId;
+  const payId = 'pay_idemp_' + Date.now();
+
+  const payload = JSON.stringify({
+    event: 'payment.captured',
+    payload: {
+      payment: {
+        entity: {
+          id: payId,
+          amount: 10000,
+          currency: 'INR',
+          order_id: orderId,
+          status: 'captured',
+          notes: { session_id: sessId }
+        }
+      }
+    }
+  });
+  const sig = crypto.createHmac('sha256', TEST_RAZORPAY_SECRET).update(payload).digest('hex');
+
+  // 1. Initial Webhook: Reconciles payment
+  const firstRes = await makeRequest('POST', '/api/payments/webhook', payload, { 'x-razorpay-signature': sig });
+  assert.strictEqual(firstRes.statusCode, 200);
+  assert.strictEqual(firstRes.body.reconciliation_status, 'VERIFIED');
+
+  // Verify DB state
+  const payInDb = await db.get('SELECT * FROM payments WHERE payment_id = ?', payId);
+  assert.strictEqual(payInDb.status, 'SUCCESS');
+  assert.strictEqual(payInDb.reconciliation_status, 'VERIFIED');
+  const confirmTime = payInDb.confirmation_timestamp;
+
+  // 2. Duplicate Delivery: Exactly identical webhook arrives again
+  const duplicateRes = await makeRequest('POST', '/api/payments/webhook', payload, { 'x-razorpay-signature': sig });
+  assert.strictEqual(duplicateRes.statusCode, 200);
+  assert.strictEqual(duplicateRes.body.duplicate, true);
+  assert.strictEqual(duplicateRes.body.idempotent, true);
+
+  // Check DB state: unchanged
+  const payAfterDup = await db.get('SELECT * FROM payments WHERE payment_id = ?', payId);
+  assert.strictEqual(payAfterDup.confirmation_timestamp, confirmTime);
+
+  // 3. Out-of-order Delivery: Late payment.failed event arrives for the already reconciled order
+  const failedPayload = JSON.stringify({
+    event: 'payment.failed',
+    payload: {
+      payment: {
+        entity: {
+          id: 'pay_failed_late_' + Date.now(),
+          amount: 10000,
+          currency: 'INR',
+          order_id: orderId,
+          status: 'failed',
+          notes: { session_id: sessId }
+        }
+      }
+    }
+  });
+  const failedSig = crypto.createHmac('sha256', TEST_RAZORPAY_SECRET).update(failedPayload).digest('hex');
+  const outOfOrderRes = await makeRequest('POST', '/api/payments/webhook', failedPayload, { 'x-razorpay-signature': failedSig });
+  assert.strictEqual(outOfOrderRes.statusCode, 200);
+  assert.strictEqual(outOfOrderRes.body.out_of_order, true);
+  assert.strictEqual(outOfOrderRes.body.idempotent, true);
+
+  // Confirm DB state: session is still PAID, initial payment remains SUCCESS & VERIFIED!
+  const sessStillPaid = await db.get('SELECT status FROM sessions WHERE session_id = ?', sessId);
+  assert.strictEqual(sessStillPaid.status, 'PAID');
+  const originalPaymentStillVerified = await db.get('SELECT * FROM payments WHERE payment_id = ?', payId);
+  assert.strictEqual(originalPaymentStillVerified.status, 'SUCCESS');
+  assert.strictEqual(originalPaymentStillVerified.reconciliation_status, 'VERIFIED');
+
+  // Clean up
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
 });
 
 test('TEARDOWN: Stop test server', async () => {

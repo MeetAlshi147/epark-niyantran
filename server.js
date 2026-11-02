@@ -116,6 +116,35 @@ function parseRequestBody(req) {
 }
 
 /**
+ * Helper to parse JSON body while preserving exact raw bytes/buffer for cryptographic signature validation
+ */
+function parseRequestBodyWithRaw(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let length = 0;
+    req.on('data', chunk => {
+      chunks.push(chunk);
+      length += chunk.length;
+      if (length > 10 * 1024 * 1024) {
+        req.destroy();
+        reject(new Error('Payload too large'));
+      }
+    });
+    req.on('end', () => {
+      const rawBuffer = Buffer.concat(chunks);
+      const rawStr = rawBuffer.toString('utf8');
+      if (!rawStr || !rawStr.trim()) return resolve({ body: {}, rawBody: '', rawBuffer });
+      try {
+        resolve({ body: JSON.parse(rawStr), rawBody: rawStr, rawBuffer });
+      } catch (err) {
+        resolve({ body: { rawText: rawStr }, rawBody: rawStr, rawBuffer });
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+/**
  * Send JSON response with security & CORS headers
  */
 function sendJson(res, statusCode, data) {
@@ -592,6 +621,22 @@ const server = http.createServer(async (req, res) => {
       }
 
       const order = await createRazorpayOrder(sessionId, orderAmount, vehiclePlate);
+      if (order && order.orderId && sessionId && sessionId !== 'TEST') {
+        const orderRecordId = 'ORDER-' + order.orderId;
+        await db.run(`
+          INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
+          VALUES (?, ?, ?, ?, ?, 'ORDER_CREATED', 'RAZORPAY', ?, 'PENDING', ?)
+          ON CONFLICT (payment_id) DO NOTHING
+        `,
+          orderRecordId,
+          sessionId,
+          vehiclePlate || 'UNKNOWN',
+          order.orderId,
+          orderAmount,
+          new Date().toISOString(),
+          'ORDER_CREATED'
+        );
+      }
       return sendJson(res, 200, order);
     }
 
@@ -599,7 +644,21 @@ const server = http.createServer(async (req, res) => {
     // Records verified payment and generates exit pass, but does NOT release slot until barrier exit
     if (pathname === '/api/payments/razorpay/verify' && method === 'POST') {
       const body = await parseRequestBody(req);
-      const { session_id, razorpay_order_id, razorpay_payment_id, razorpay_signature, method: payMethod } = body;
+      const { session_id, razorpay_order_id, razorpay_payment_id, razorpay_signature, method: payMethod, currency, amount } = body;
+
+      if (!session_id || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+        return sendJson(res, 400, {
+          success: false,
+          error: 'session_id, razorpay_order_id, razorpay_payment_id, and razorpay_signature are all required'
+        });
+      }
+
+      if (currency && currency.toUpperCase() !== 'INR') {
+        return sendJson(res, 400, {
+          success: false,
+          error: `Invalid currency: received ${currency}, expected INR`
+        });
+      }
 
       const verification = verifyRazorpaySignature(razorpay_order_id, razorpay_payment_id, razorpay_signature);
       if (!verification.valid) {
@@ -621,6 +680,37 @@ const server = http.createServer(async (req, res) => {
       let exitPass = null;
       let verifiedAmount = toCurrency(session.total_amount);
 
+      // Look up server-generated order if present to verify amount and order ID
+      const serverOrder = await db.get(
+        "SELECT * FROM payments WHERE (provider_ref = ? OR payment_id = ?) AND session_id = ?",
+        razorpay_order_id, 'ORDER-' + razorpay_order_id, session_id
+      );
+
+      const vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', session.vehicle_plate);
+      const invoice = generateParkingInvoice(session, now, null, vehicle);
+
+      // Reconcile with any previous payments to prevent double charging (Mandatory Adjustment #4)
+      const previousPayments = await db.all(
+        "SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE session_id = ? AND status IN ('SUCCESS', 'PAID') AND payment_id != ?",
+        session_id, paymentRecordId
+      );
+      const previouslyPaid = toCurrency(previousPayments[0]?.total || 0);
+      const additionalDue = Math.max(0, toCurrency(invoice.totalAmount - previouslyPaid));
+      const expectedDue = serverOrder ? toCurrency(serverOrder.amount) : (additionalDue > 0 ? additionalDue : invoice.totalAmount);
+
+      if (amount !== undefined && amount !== null) {
+        const clientAmount = toCurrency(amount);
+        if (clientAmount !== expectedDue && clientAmount !== additionalDue && clientAmount !== invoice.totalAmount) {
+          return sendJson(res, 400, {
+            success: false,
+            error: `Payment amount mismatch: received ₹${clientAmount}, expected ₹${expectedDue}`
+          });
+        }
+        verifiedAmount = clientAmount;
+      } else {
+        verifiedAmount = expectedDue;
+      }
+
       await db.transaction(async (tx) => {
         // Fetch session row with row-level lock (FOR UPDATE in PostgreSQL; stripped in SQLite)
         sessionRow = await tx.get(
@@ -638,37 +728,29 @@ const server = http.createServer(async (req, res) => {
 
         // Idempotency: check if this payment was already recorded
         const existingPayment = await tx.get(
-          'SELECT * FROM payments WHERE payment_id = ? OR (session_id = ? AND provider_ref = ?)',
+          "SELECT * FROM payments WHERE payment_id = ? OR (session_id = ? AND provider_ref = ? AND status IN ('SUCCESS', 'PAID'))",
           paymentRecordId,
           session_id,
           razorpay_order_id
         );
 
-        if (existingPayment) {
+        if (existingPayment && (existingPayment.status === 'SUCCESS' || existingPayment.status === 'PAID')) {
           alreadyProcessed = true;
           verifiedAmount = toCurrency(existingPayment.amount);
           exitPass = generateExitPass(sessionRow, existingPayment);
           return;
         }
 
-        const vehicle = await tx.get('SELECT * FROM vehicles WHERE plate = ?', sessionRow.vehicle_plate);
-        const invoice = generateParkingInvoice(sessionRow, now, null, vehicle);
-
-        // Reconcile with any previous payments to prevent double charging (Mandatory Adjustment #4)
-        const previousPayments = await tx.all(
-          "SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE session_id = ? AND status IN ('SUCCESS', 'PAID')",
-          session_id
-        );
-        const previouslyPaid = toCurrency(previousPayments[0]?.total || 0);
-        const additionalDue = Math.max(0, toCurrency(invoice.totalAmount - previouslyPaid));
-
-        verifiedAmount = body.amount ? toCurrency(body.amount) : (additionalDue > 0 ? additionalDue : invoice.totalAmount);
-
         // Record verified payment with conflict safety
         await tx.run(`
           INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
           VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, 'VERIFIED', ?)
-          ON CONFLICT (payment_id) DO NOTHING
+          ON CONFLICT (payment_id) DO UPDATE SET
+            status = 'SUCCESS',
+            reconciliation_status = 'VERIFIED',
+            amount = excluded.amount,
+            confirmation_timestamp = excluded.confirmation_timestamp
+          WHERE payments.reconciliation_status != 'VERIFIED'
         `,
           paymentRecordId,
           session_id,
@@ -679,6 +761,14 @@ const server = http.createServer(async (req, res) => {
           now,
           razorpay_signature || 'SIG_VERIFIED'
         );
+
+        // Mark server order as reconciled if exists
+        if (serverOrder && serverOrder.payment_id && serverOrder.payment_id.startsWith('ORDER-')) {
+          await tx.run(
+            "UPDATE payments SET reconciliation_status = 'RECONCILED' WHERE payment_id = ?",
+            serverOrder.payment_id
+          );
+        }
 
         // Update session status to 'PAID' (Mandatory Adjustment #2: do NOT complete session or free slot yet)
         await tx.run(
@@ -717,9 +807,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       // Send Receipt SMS once
-      const vehicle = await db.get('SELECT phone FROM vehicles WHERE plate = ?', session.vehicle_plate);
+      const vehicleRow = await db.get('SELECT phone FROM vehicles WHERE plate = ?', session.vehicle_plate);
       const receiptMsg = `[Smart Parking] Payment of ₹${verifiedAmount} verified via Razorpay (${paymentRecordId}). 15-minute exit authorization granted. Proceed to exit barrier. Thank you!`;
-      await dispatchSms(session_id, vehicle ? vehicle.phone : '+91 9800000000', 'PAYMENT_RECEIPT', receiptMsg);
+      await dispatchSms(session_id, vehicleRow ? vehicleRow.phone : '+91 9800000000', 'PAYMENT_RECEIPT', receiptMsg);
 
       await recordAudit('PAYMENT', paymentRecordId, 'RAZORPAY_PAYMENT_VERIFIED', operatorId, session.status, 'PAID', `Razorpay Order ${razorpay_order_id} Verified, Exit Pass Issued`);
 
@@ -737,8 +827,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Razorpay Webhook Callback (Asynchronous Event Processing)
+    // Uses exact original raw HTTP request body bytes for HMAC-SHA256 signature verification
     if (pathname === '/api/payments/webhook' && method === 'POST') {
-      const body = await parseRequestBody(req);
+      const { body, rawBody, rawBuffer } = await parseRequestBodyWithRaw(req);
       const signature = req.headers['x-razorpay-signature'] || '';
       const secret = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET || getApiSettings().payment?.keySecret;
 
@@ -746,8 +837,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { success: false, error: 'Webhook secret key or x-razorpay-signature header missing' });
       }
 
-      // Strict constant-time HMAC SHA-256 verification
-      const expected = crypto.createHmac('sha256', secret).update(JSON.stringify(body)).digest('hex');
+      // Strict constant-time HMAC SHA-256 verification directly over raw request bytes
+      const expected = crypto.createHmac('sha256', secret).update(rawBuffer).digest('hex');
       let isValidWebhook = false;
       try {
         const expBuf = Buffer.from(expected, 'utf8');
@@ -766,10 +857,22 @@ const server = http.createServer(async (req, res) => {
       const event = body.event;
       const paymentEntity = body.payload?.payment?.entity;
       const orderEntity = body.payload?.order?.entity;
-      const sessionId = paymentEntity?.notes?.session_id || orderEntity?.notes?.session_id;
+
+      if (!paymentEntity && !orderEntity) {
+        return sendJson(res, 200, { success: true, message: 'Webhook ignored: no payment or order entity in payload' });
+      }
+
+      const paymentId = paymentEntity?.id;
+      const orderId = paymentEntity?.order_id || orderEntity?.id;
+      let sessionId = paymentEntity?.notes?.session_id || orderEntity?.notes?.session_id || body.notes?.session_id;
+
+      if (!sessionId && orderId) {
+        const orderRow = await db.get("SELECT session_id FROM payments WHERE provider_ref = ? OR payment_id = ?", orderId, 'ORDER-' + orderId);
+        if (orderRow) sessionId = orderRow.session_id;
+      }
 
       if (!sessionId) {
-        return sendJson(res, 200, { success: true, message: 'Webhook received without session_id' });
+        return sendJson(res, 200, { success: true, message: 'Webhook received without identifiable session_id' });
       }
 
       const session = await db.get('SELECT * FROM sessions WHERE session_id = ?', sessionId);
@@ -777,39 +880,151 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { success: true, message: 'Session not found for webhook' });
       }
 
-      const paymentRecordId = paymentEntity?.id || ('PAY-WH-' + Date.now());
-      const now = new Date().toISOString();
-      const amount = paymentEntity ? fromPaise(paymentEntity.amount) : toCurrency(session.total_amount);
+      // Currency Verification (Requirement 2)
+      const currency = (paymentEntity?.currency || orderEntity?.currency || 'INR').toUpperCase();
+      if (currency !== 'INR') {
+        return sendJson(res, 400, { success: false, error: `Invalid currency: received ${currency}, expected INR` });
+      }
 
-      let isIdempotent = false;
+      // Amount Verification against server order and invoice (Requirement 2)
+      const vehicle = await db.get('SELECT * FROM vehicles WHERE plate = ?', session.vehicle_plate);
+      const invoice = generateParkingInvoice(session, new Date(), null, vehicle);
+
+      const serverOrder = orderId ? await db.get(
+        "SELECT * FROM payments WHERE (provider_ref = ? OR payment_id = ?) AND session_id = ?",
+        orderId, 'ORDER-' + orderId, sessionId
+      ) : null;
+
+      const webhookAmountInPaise = paymentEntity?.amount ?? orderEntity?.amount;
+      if (webhookAmountInPaise === undefined || webhookAmountInPaise === null) {
+        return sendJson(res, 400, { success: false, error: 'Webhook payload missing payment amount' });
+      }
+      const webhookAmount = fromPaise(webhookAmountInPaise);
+
+      const previousPayments = await db.all(
+        "SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE session_id = ? AND status IN ('SUCCESS', 'PAID') AND payment_id != ?",
+        sessionId, paymentId || ''
+      );
+      const previouslyPaid = toCurrency(previousPayments[0]?.total || 0);
+      const additionalDue = Math.max(0, toCurrency(invoice.totalAmount - previouslyPaid));
+      const expectedDue = serverOrder ? toCurrency(serverOrder.amount) : (additionalDue > 0 ? additionalDue : invoice.totalAmount);
+
+      if (webhookAmount !== expectedDue && webhookAmount !== additionalDue && webhookAmount !== invoice.totalAmount) {
+        return sendJson(res, 400, {
+          success: false,
+          error: `Payment amount mismatch: received ₹${webhookAmount}, expected ₹${expectedDue}`
+        });
+      }
+
+      // Protection against duplicate and out-of-order webhooks (Requirement 3)
+      const now = new Date().toISOString();
+      const paymentRecordId = paymentId || ('PAY-WH-' + Date.now());
+      let isDuplicate = false;
+      let isOutOfOrder = false;
+
       await db.transaction(async (tx) => {
-        const existing = await tx.get('SELECT * FROM payments WHERE payment_id = ?', paymentRecordId);
-        if (existing) {
-          isIdempotent = true;
+        // A. Check if this exact payment ID was already reconciled
+        if (paymentId) {
+          const existingPayment = await tx.get('SELECT * FROM payments WHERE payment_id = ?', paymentId);
+          if (existingPayment && (existingPayment.status === 'SUCCESS' || existingPayment.reconciliation_status === 'VERIFIED')) {
+            isDuplicate = true;
+            return;
+          }
+        }
+
+        // B. Check if this order was already reconciled by another payment
+        if (orderId) {
+          const existingOrderPayment = await tx.get(
+            "SELECT * FROM payments WHERE provider_ref = ? AND status IN ('SUCCESS', 'PAID') AND reconciliation_status = 'VERIFIED'",
+            orderId
+          );
+          if (existingOrderPayment) {
+            isOutOfOrder = true;
+            return;
+          }
+        }
+
+        // C. Out-of-order failed event handling: never alter an already reconciled session
+        if (event === 'payment.failed' || (paymentEntity && paymentEntity.status === 'failed')) {
+          if (paymentId) {
+            await tx.run(`
+              INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
+              VALUES (?, ?, ?, ?, ?, 'FAILED', ?, ?, 'FAILED', ?)
+              ON CONFLICT (payment_id) DO NOTHING
+            `,
+              paymentId,
+              sessionId,
+              session.vehicle_plate,
+              orderId || 'WEBHOOK',
+              webhookAmount,
+              paymentEntity?.method || 'RAZORPAY_WEBHOOK',
+              now,
+              signature
+            );
+          }
           return;
         }
 
+        // D. Reconcile verified payment
         await tx.run(`
           INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
           VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, 'VERIFIED', ?)
-          ON CONFLICT (payment_id) DO NOTHING
+          ON CONFLICT (payment_id) DO UPDATE SET
+            status = 'SUCCESS',
+            reconciliation_status = 'VERIFIED',
+            amount = excluded.amount,
+            confirmation_timestamp = excluded.confirmation_timestamp
+          WHERE payments.reconciliation_status != 'VERIFIED'
         `,
           paymentRecordId,
           sessionId,
           session.vehicle_plate,
-          paymentEntity?.order_id || 'WEBHOOK',
-          amount,
+          orderId || 'WEBHOOK',
+          webhookAmount,
           paymentEntity?.method || 'RAZORPAY_WEBHOOK',
           now,
-          signature || 'WEBHOOK_VERIFIED'
+          signature
         );
 
+        if (serverOrder && serverOrder.payment_id && serverOrder.payment_id.startsWith('ORDER-')) {
+          await tx.run(
+            "UPDATE payments SET reconciliation_status = 'RECONCILED' WHERE payment_id = ?",
+            serverOrder.payment_id
+          );
+        }
+
         if (session.status !== 'COMPLETED') {
-          await tx.run("UPDATE sessions SET status = 'PAID' WHERE session_id = ?", sessionId);
+          await tx.run("UPDATE sessions SET status = 'PAID', total_amount = ? WHERE session_id = ?", invoice.totalAmount, sessionId);
         }
       });
 
-      return sendJson(res, 200, { success: true, event, idempotent: isIdempotent });
+      if (isDuplicate) {
+        return sendJson(res, 200, {
+          success: true,
+          event,
+          duplicate: true,
+          idempotent: true,
+          message: 'Duplicate webhook: payment already reconciled.'
+        });
+      }
+
+      if (isOutOfOrder) {
+        return sendJson(res, 200, {
+          success: true,
+          event,
+          out_of_order: true,
+          idempotent: true,
+          message: 'Out-of-order webhook ignored: payment already reconciled.'
+        });
+      }
+
+      return sendJson(res, 200, {
+        success: true,
+        event,
+        payment_id: paymentRecordId,
+        amount: webhookAmount,
+        reconciliation_status: 'VERIFIED'
+      });
     }
 
     // ----------------------------------------------------
