@@ -605,7 +605,7 @@ const server = http.createServer(async (req, res) => {
         const previouslyPaid = toCurrency(previousPayments[0]?.total || 0);
         const additionalDue = Math.max(0, toCurrency(invoice.totalAmount - previouslyPaid));
 
-        if (additionalDue === 0) {
+        if (!amount && additionalDue === 0) {
           return sendJson(res, 200, {
             success: true,
             is_zero_charge: true,
@@ -617,7 +617,7 @@ const server = http.createServer(async (req, res) => {
             eligible_for_exit: true
           });
         }
-        orderAmount = additionalDue;
+        orderAmount = amount ? toCurrency(amount) : additionalDue;
       } else if (!orderAmount) {
         orderAmount = 100;
       }
