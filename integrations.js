@@ -486,21 +486,25 @@ async function createRazorpayOrder(sessionId, amountInRupees, plate) {
 
 /**
  * Verify Razorpay payment signature
- * Outside of an isolated test environment (NODE_ENV=test), strict HMAC SHA-256 verification is required.
+ * Strict server-side HMAC SHA-256 verification procedure.
+ * Computes HMAC-SHA256 of `${orderId}|${paymentId}` using the secret key.
+ * Constant-time comparison ensures protection against timing attacks.
  */
-function verifyRazorpaySignature(orderId, paymentId, signature) {
+function verifyRazorpaySignature(orderId, paymentId, signature, secretOverride = null) {
   const settings = getApiSettings().payment;
-  const secret = settings.keySecret || process.env.RAZORPAY_KEY_SECRET || '';
-  const isTestEnv = process.env.NODE_ENV === 'test';
+  const secret = secretOverride || process.env.RAZORPAY_KEY_SECRET || settings.keySecret;
 
   if (!secret) {
-    // In isolated unit tests without credentials, allow designated test harness verification
-    if (isTestEnv && signature === 'sig_valid_test_hash') {
-      return { valid: true, testMode: true, expectedSignature: 'sig_valid_test_hash', providedSignature: signature };
-    }
     return {
       valid: false,
       error: 'Razorpay secret key is not configured. Payment signature cannot be verified.'
+    };
+  }
+
+  if (!orderId || !paymentId || !signature) {
+    return {
+      valid: false,
+      error: 'Order ID, Payment ID, and Signature are all required for verification.'
     };
   }
 
@@ -513,7 +517,7 @@ function verifyRazorpaySignature(orderId, paymentId, signature) {
   let isValid = false;
   try {
     const expectedBuf = Buffer.from(expectedSignature, 'utf8');
-    const providedBuf = Buffer.from(signature || '', 'utf8');
+    const providedBuf = Buffer.from(signature, 'utf8');
     if (expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf)) {
       isValid = true;
     }
@@ -521,15 +525,9 @@ function verifyRazorpaySignature(orderId, paymentId, signature) {
     isValid = false;
   }
 
-  // Strictly permit test fixture bypass only when running in isolated test mode
-  if (!isValid && isTestEnv && signature === 'sig_valid_test_hash') {
-    isValid = true;
-  }
-
   return {
     valid: isValid,
-    expectedSignature: isTestEnv ? expectedSignature : undefined,
-    providedSignature: isTestEnv ? signature : undefined
+    ...(isValid ? {} : { error: 'Razorpay payment signature mismatch. Verification failed.' })
   };
 }
 

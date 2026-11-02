@@ -740,14 +740,27 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/payments/webhook' && method === 'POST') {
       const body = await parseRequestBody(req);
       const signature = req.headers['x-razorpay-signature'] || '';
-      const secret = getApiSettings().payment?.keySecret || process.env.RAZORPAY_KEY_SECRET || '';
+      const secret = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET || getApiSettings().payment?.keySecret;
 
-      // Verify webhook signature if secret configured
-      if (secret && signature) {
-        const expected = crypto.createHmac('sha256', secret).update(JSON.stringify(body)).digest('hex');
-        if (expected !== signature && process.env.NODE_ENV !== 'test') {
-          return sendJson(res, 400, { success: false, error: 'Invalid webhook signature' });
+      if (!secret || !signature) {
+        return sendJson(res, 400, { success: false, error: 'Webhook secret key or x-razorpay-signature header missing' });
+      }
+
+      // Strict constant-time HMAC SHA-256 verification
+      const expected = crypto.createHmac('sha256', secret).update(JSON.stringify(body)).digest('hex');
+      let isValidWebhook = false;
+      try {
+        const expBuf = Buffer.from(expected, 'utf8');
+        const sigBuf = Buffer.from(signature, 'utf8');
+        if (expBuf.length === sigBuf.length && crypto.timingSafeEqual(expBuf, sigBuf)) {
+          isValidWebhook = true;
         }
+      } catch (_) {
+        isValidWebhook = false;
+      }
+
+      if (!isValidWebhook) {
+        return sendJson(res, 400, { success: false, error: 'Invalid Razorpay webhook signature. Verification failed.' });
       }
 
       const event = body.event;
@@ -1420,7 +1433,13 @@ const server = http.createServer(async (req, res) => {
         let paymentRecordId = verifiedPayment ? verifiedPayment.payment_id : null;
 
         // 1. Zero-charge sessions (< 15 mins free grace tier) eligible for exit without Razorpay (Adjustment #5)
-        if (totalAmount === 0) {
+        // STRICT REQUIREMENT 3: Zero-charge exit is allowed ONLY when there are no outstanding authorized fines or other payable amounts!
+        const isEligibleZeroCharge = (totalAmount === 0) &&
+                                     (!invoice.fineAmount || invoice.fineAmount === 0) &&
+                                     (!session.has_pending_fine) &&
+                                     (!session.fine_amount || toCurrency(session.fine_amount) === 0);
+
+        if (isEligibleZeroCharge) {
           canExit = true;
           isZeroChargeExit = true;
           if (!verifiedPayment) {
@@ -1486,15 +1505,21 @@ const server = http.createServer(async (req, res) => {
 
         if (!canExit) {
           // Payment required: STRICTLY REJECT EXIT. Slot is NOT released.
+          const errorMsg = invoice.fineAmount > 0
+            ? `Vehicle has an outstanding authorized fine of ₹${invoice.fineAmount}. Payment required before barrier exit.`
+            : 'Payment required before vehicle exit. Parking barrier will not open until payment is verified.';
+
           outcome = {
             statusCode: 402,
             payload: {
               success: false,
-              error: 'Payment required before vehicle exit. Parking barrier will not open until payment is verified.',
+              error: errorMsg,
               requires_payment: true,
               session_id: sessionId,
               vehicle_plate: session.vehicle_plate,
               total_amount: totalAmount,
+              fine_amount: invoice.fineAmount,
+              basic_charge: invoice.basicCharge,
               invoice
             }
           };
@@ -2135,6 +2160,12 @@ function startServer(port = PORT, host = '0.0.0.0') {
     // Fail-closed startup: ensure database initialization completes before binding listener
     const startupGate = initPromise || Promise.resolve();
     startupGate.then(() => {
+      // Fail-closed startup: require EXIT_PASS_SECRET from Google Secret Manager in production
+      if (process.env.NODE_ENV === 'production' && !process.env.EXIT_PASS_SECRET) {
+        logger.error('CRITICAL STARTUP FAILURE: EXIT_PASS_SECRET from Google Secret Manager is required in production. Failing closed.');
+        process.exit(1);
+      }
+
       server.listen(port, host, () => {
         const addr = server.address();
         const actualPort = typeof addr === 'object' && addr ? addr.port : port;

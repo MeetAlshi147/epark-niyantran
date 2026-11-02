@@ -158,6 +158,7 @@ jobs:
           secrets: |
             DATABASE_URL=epark-database-url:latest
             PII_HASH_SALT=epark-pii-hash-salt:latest
+            EXIT_PASS_SECRET=epark-exit-pass-secret:latest
           env_vars: |
             GCP_PROJECT_ID=epark-niyantran-2026
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026

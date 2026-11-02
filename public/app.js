@@ -1535,24 +1535,8 @@ async function submitExitPayment() {
         rzp.open();
         return;
       } else {
-        // Test mode sandbox direct verification fallback
-        showToast('Test Sandbox', 'Simulating verified Razorpay payment...', 'info');
-        const verifyRes = await fetch('/api/payments/razorpay/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            session_id: sessionId,
-            razorpay_order_id: orderData.orderId || ('order_' + Date.now()),
-            razorpay_payment_id: 'pay_test_' + Date.now(),
-            razorpay_signature: 'sig_valid_test_hash'
-          })
-        });
-        const verifyData = await verifyRes.json();
-        if (verifyData.success) {
-          showToast('Payment Verified', 'Payment confirmed in Test Mode! 15-minute exit pass issued.', 'success');
-          await handleExitSessionSelect(sessionId);
-          return;
-        }
+        showToast('Payment Gateway Notice', 'Razorpay Checkout SDK is loading or unavailable. Please use Attendant Cash settlement or try again.', 'warning');
+        return;
       }
     } catch (err) {
       showToast('Payment Error', err.message, 'error');

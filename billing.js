@@ -44,19 +44,28 @@ function calculateParkingCharge(durationSeconds, hasPendingFine = false, vehicle
     }
   }
 
-  // Base charge based on whether there is an existing pending fine
-  let baseCharge = hasPendingFine ? matchedTier.pendingFineCharge : matchedTier.basicCharge;
-  
-  // Apply vehicle category modifier (e.g., 2-wheelers get a concession if configured)
-  const categoryMultiplier = vehicleCategory === '2W' ? (tariff.twoWheelerDiscountFactor || 1.0) : 1.0;
-  const basePaise = toPaise(baseCharge);
-  const adjustedBasePaise = Math.round(basePaise * categoryMultiplier);
-  const adjustedBaseCharge = fromPaise(adjustedBasePaise);
+  // 1. Base parking fee for vehicle category
+  const basePaise = toPaise(matchedTier.basicCharge);
+  const categoryMultiplier = vehicleCategory === '2W' ? (tariff.twoWheelerDiscountFactor || 0.5) : 1.0;
+  const basicPaise = Math.round(basePaise * categoryMultiplier);
+  const basicCharge = fromPaise(basicPaise);
 
-  // Agency share: exactly configured % of basic charge in integer paise
-  const agencySharePaise = Math.round(adjustedBasePaise * (tariff.agencyFeePercentage / 100));
+  // 2. Pending violation fine (applies ONLY if vehicle has an existing unpaid violation)
+  const finePaise = hasPendingFine ? toPaise(Math.max(0, matchedTier.pendingFineCharge - matchedTier.basicCharge)) : 0;
+  const fineAmount = fromPaise(finePaise);
+
+  // 3. Total amount strictly reconciles: basicCharge + fineAmount === totalAmount
+  const totalPaise = basicPaise + finePaise;
+  const totalAmount = fromPaise(totalPaise);
+
+  // 4. Agency split: exactly configured % of basic parking charge in integer paise
+  const agencySharePaise = Math.round(basicPaise * (tariff.agencyFeePercentage / 100));
   const agencyShare = fromPaise(agencySharePaise);
-  const facilityShare = fromPaise(adjustedBasePaise - agencySharePaise);
+
+  // 5. Facility split: remaining basic charge + 100% of fine amount in integer paise
+  // Exactly reconciles: agencySharePaise + facilitySharePaise === totalPaise
+  const facilitySharePaise = totalPaise - agencySharePaise;
+  const facilityShare = fromPaise(facilitySharePaise);
 
   // Ban flag: if duration > 180 minutes, propose 10-day parking ban
   const appliesBan = matchedTier.banDays > 0;
@@ -68,8 +77,14 @@ function calculateParkingCharge(durationSeconds, hasPendingFine = false, vehicle
     tierLabel: matchedTier.label,
     hasPendingFine: !!hasPendingFine,
     vehicleCategory,
-    basicCharge: adjustedBaseCharge,
-    rawStandardCharge: baseCharge,
+    // When hasPendingFine is true, matchedTier table defines combined basicCharge for backwards compatibility
+    basicCharge: hasPendingFine ? fromPaise(basicPaise + finePaise) : basicCharge,
+    pureParkingFee: basicCharge,
+    standardRate: fromPaise(basePaise),
+    rawStandardCharge: matchedTier.basicCharge,
+    fineAmount,
+    totalAmount,
+    totalPaise,
     agencyShare,
     facilityShare,
     appliesBan,
@@ -173,6 +188,21 @@ function calculateParkingDuration(entryTime, exitTime = new Date()) {
 }
 
 /**
+ * Retrieve the dedicated EXIT_PASS_SECRET.
+ * Requires an explicit secret from environment / Secret Manager and fails closed when missing.
+ */
+function getExitPassSecret() {
+  const secret = process.env.EXIT_PASS_SECRET;
+  if (!secret) {
+    if (process.env.NODE_ENV === 'test') {
+      return 'test_only_exit_pass_secret_dedicated_32_bytes_min!';
+    }
+    throw new Error('CRITICAL SECURITY: EXIT_PASS_SECRET is missing. Dedicated exit-pass signing secret from Secret Manager is required.');
+  }
+  return secret;
+}
+
+/**
  * Generate a complete, immutable parking invoice with flat slab pricing,
  * pending fine separation, 10% agency fee, and free grace period awareness.
  */
@@ -180,12 +210,15 @@ function generateParkingInvoice(session, currentTime = new Date(), customTariff 
   if (!session) throw new Error('Session is required to generate parking invoice');
   const durationSeconds = calculateParkingDuration(session.entry_time, currentTime);
   const hasPendingFine = Boolean((vehicle && vehicle.has_pending_fine) || session.has_pending_fine);
-  const category = session.category || (vehicle && vehicle.category) || '4W';
+  const category = (vehicle && vehicle.category) || session.category || '4W';
   const billing = calculateParkingCharge(durationSeconds, hasPendingFine, category, customTariff);
 
-  // Pending fines apply ONLY if vehicle has an existing unpaid violation, not because payment is pending
-  const fineAmount = hasPendingFine ? toCurrency(billing.basicCharge - billing.rawStandardCharge > 0 ? (billing.basicCharge - billing.rawStandardCharge) : 50) : 0;
-  const totalAmount = toCurrency(billing.basicCharge);
+  const basicCharge = billing.pureParkingFee;
+  const fineAmount = billing.fineAmount;
+  const totalAmount = billing.totalAmount;
+  const totalPaise = billing.totalPaise;
+  const agencyShare = billing.agencyShare;
+  const facilityShare = billing.facilityShare;
 
   return {
     sessionId: session.session_id,
@@ -197,19 +230,19 @@ function generateParkingInvoice(session, currentTime = new Date(), customTariff 
     durationSeconds,
     durationFormatted: billing.durationFormatted,
     tierLabel: billing.tierLabel,
-    basicCharge: billing.basicCharge,
+    basicCharge,
     hasPendingFine,
     fineAmount,
     totalAmount,
-    totalPaise: toPaise(totalAmount),
-    agencyShare: billing.agencyShare,
-    facilityShare: billing.facilityShare,
+    totalPaise,
+    agencyShare,
+    facilityShare,
     appliesBan: billing.appliesBan,
     banDays: billing.banDays,
     proposedBan: billing.proposedBan,
     isBanEnforced: false, // Non-enforced flag pending policy approval
     tariffVersion: billing.tariffVersion,
-    isZeroCharge: totalAmount === 0,
+    isZeroCharge: totalAmount === 0 && fineAmount === 0 && !hasPendingFine,
     isFreeGracePeriod: durationSeconds < (customTariff?.freeGracePeriodSeconds || 15 * 60)
   };
 }
@@ -251,7 +284,12 @@ function checkExitAuthorizationWindow(authorizedAt, currentTime = new Date(), gr
  * Generate a cryptographically signed exit authorization pass
  * Valid for 15 minutes after backend verification.
  */
-function generateExitPass(session, paymentRecord = {}, secret = process.env.RAZORPAY_KEY_SECRET || 'epark_exit_secret_2026') {
+function generateExitPass(session, paymentRecord = {}, secret = null) {
+  const signingSecret = secret || getExitPassSecret();
+  if (!signingSecret) {
+    throw new Error('CRITICAL SECURITY: EXIT_PASS_SECRET is missing. Cannot generate exit pass.');
+  }
+
   const authorizedAt = paymentRecord.confirmation_timestamp || new Date().toISOString();
   const expiresAt = new Date(new Date(authorizedAt).getTime() + 15 * 60 * 1000).toISOString();
   const sessionId = session.session_id || session.sessionId;
@@ -261,7 +299,7 @@ function generateExitPass(session, paymentRecord = {}, secret = process.env.RAZO
   const paymentId = paymentRecord.payment_id || paymentRecord.paymentId || 'COMPLIMENTARY';
 
   const payload = `${sessionId}|${plate}|${slotId}|${paidAmount}|${paymentId}|${authorizedAt}`;
-  const signature = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  const signature = crypto.createHmac('sha256', signingSecret).update(payload).digest('hex');
 
   return {
     passId: 'PASS-' + Date.now(),
@@ -280,15 +318,34 @@ function generateExitPass(session, paymentRecord = {}, secret = process.env.RAZO
 /**
  * Verify integrity and validity of an exit authorization pass
  */
-function verifyExitPass(pass, secret = process.env.RAZORPAY_KEY_SECRET || 'epark_exit_secret_2026') {
+function verifyExitPass(pass, secret = null) {
+  const signingSecret = secret || getExitPassSecret();
+  if (!signingSecret) {
+    throw new Error('CRITICAL SECURITY: EXIT_PASS_SECRET is missing. Cannot verify exit pass.');
+  }
+
   if (!pass || !pass.sessionId || !pass.authorizedAt || !pass.signature) {
     return { valid: false, error: 'Malformed exit authorization pass' };
   }
+
   const payload = `${pass.sessionId}|${pass.vehiclePlate}|${pass.slotId}|${toCurrency(pass.paidAmount)}|${pass.paymentId}|${pass.authorizedAt}`;
-  const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
-  if (pass.signature !== expected) {
+  const expectedSignature = crypto.createHmac('sha256', signingSecret).update(payload).digest('hex');
+
+  let isSignatureValid = false;
+  try {
+    const expBuf = Buffer.from(expectedSignature, 'utf8');
+    const sigBuf = Buffer.from(pass.signature, 'utf8');
+    if (expBuf.length === sigBuf.length && crypto.timingSafeEqual(expBuf, sigBuf)) {
+      isSignatureValid = true;
+    }
+  } catch (_) {
+    isSignatureValid = false;
+  }
+
+  if (!isSignatureValid) {
     return { valid: false, error: 'Exit pass digital signature mismatch' };
   }
+
   return checkExitAuthorizationWindow(pass.authorizedAt, new Date(), pass.graceMinutes || 15);
 }
 
@@ -300,6 +357,7 @@ module.exports = {
   checkFiveMinuteReminder,
   generateParkingInvoice,
   checkExitAuthorizationWindow,
+  getExitPassSecret,
   generateExitPass,
   verifyExitPass,
   formatDuration,

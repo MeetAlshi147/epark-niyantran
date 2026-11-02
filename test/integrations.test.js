@@ -40,13 +40,17 @@ test('Razorpay Payment Gateway: creates order and validates HMAC signature', asy
   assert.strictEqual(order.amountInPaise, 25000);
   assert.ok(order.orderId.startsWith('order_'));
 
-  // Valid signature verification
-  const verification = verifyRazorpaySignature(order.orderId, 'pay_12345678', 'sig_valid_test_hash');
+  // Valid signature verification using actual HMAC SHA-256
+  const crypto = require('crypto');
+  const secret = getApiSettings().payment?.keySecret || process.env.RAZORPAY_KEY_SECRET || 'test_key_secret_2026';
+  const validSig = crypto.createHmac('sha256', secret).update(`${order.orderId}|pay_12345678`).digest('hex');
+  const verification = verifyRazorpaySignature(order.orderId, 'pay_12345678', validSig, secret);
   assert.strictEqual(verification.valid, true);
 
-  // Invalid signature must be strictly rejected
-  const invalidVerification = verifyRazorpaySignature(order.orderId, 'pay_12345678', 'invalid_random_hash_123');
+  // Invalid / tampered signature must be strictly rejected
+  const invalidVerification = verifyRazorpaySignature(order.orderId, 'pay_12345678', 'invalid_tampered_hash_123', secret);
   assert.strictEqual(invalidVerification.valid, false);
+  assert.ok(invalidVerification.error);
 });
 
 test('Gateway Settings: persists and retrieves configuration', async () => {

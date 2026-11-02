@@ -181,12 +181,17 @@ test('Payment Verification: idempotent processing on repeated callbacks', async 
     VALUES (?, ?, '4W-01', '4W', ?, ?, 'PENDING_PAYMENT', 'v1.0.0', 100, 100, 'TEST_OP', ?)
   `, testSessionId, testPlate, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
 
+  const crypto = require('crypto');
+  const testSecret = process.env.RAZORPAY_KEY_SECRET || 'test_razorpay_secret_key_12345';
+  process.env.RAZORPAY_KEY_SECRET = testSecret;
+  const validSig = crypto.createHmac('sha256', testSecret).update('order_test_idemp_1|pay_test_idemp_1').digest('hex');
+
   // First verification call
   const firstRes = await makeRequest('POST', '/api/payments/razorpay/verify', {
     session_id: testSessionId,
     razorpay_order_id: 'order_test_idemp_1',
     razorpay_payment_id: 'pay_test_idemp_1',
-    razorpay_signature: 'sig_valid_test_hash'
+    razorpay_signature: validSig
   });
   assert.strictEqual(firstRes.statusCode, 200);
   assert.strictEqual(firstRes.body.success, true);
@@ -201,7 +206,7 @@ test('Payment Verification: idempotent processing on repeated callbacks', async 
     session_id: testSessionId,
     razorpay_order_id: 'order_test_idemp_1',
     razorpay_payment_id: 'pay_test_idemp_1',
-    razorpay_signature: 'sig_valid_test_hash'
+    razorpay_signature: validSig
   });
   assert.strictEqual(secondRes.statusCode, 200);
   assert.strictEqual(secondRes.body.success, true);
@@ -230,18 +235,22 @@ test('Payment Verification: concurrent verification requests cannot double-compl
   // Mark slot 4W-02 occupied
   await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', testSessionId, '4W-02');
 
+  const testSecret = process.env.RAZORPAY_KEY_SECRET || 'test_razorpay_secret_key_12345';
+  process.env.RAZORPAY_KEY_SECRET = testSecret;
+  const concurSig = require('crypto').createHmac('sha256', testSecret).update('order_concur_1|pay_concur_1').digest('hex');
+
   // Fire two verification requests concurrently
   const p1 = makeRequest('POST', '/api/payments/razorpay/verify', {
     session_id: testSessionId,
     razorpay_order_id: 'order_concur_1',
     razorpay_payment_id: 'pay_concur_1',
-    razorpay_signature: 'sig_valid_test_hash'
+    razorpay_signature: concurSig
   });
   const p2 = makeRequest('POST', '/api/payments/razorpay/verify', {
     session_id: testSessionId,
     razorpay_order_id: 'order_concur_1',
     razorpay_payment_id: 'pay_concur_1',
-    razorpay_signature: 'sig_valid_test_hash'
+    razorpay_signature: concurSig
   });
 
   const [res1, res2] = await Promise.all([p1, p2]);
