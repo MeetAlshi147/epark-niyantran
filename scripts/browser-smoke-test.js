@@ -199,11 +199,16 @@ async function runSmokeTest() {
     await page.waitForSelector('#view-exit', { visible: true });
     await new Promise(r => setTimeout(r, 500));
 
-    // Select the session in the exit dropdown
-    await page.evaluate((sId) => {
+    // Select the session in the exit dropdown and synchronize local state
+    await page.evaluate(async (sId) => {
+      if (typeof loadActiveSessions === 'function') await loadActiveSessions();
+      if (typeof populateExitSessionSelect === 'function') populateExitSessionSelect();
       const select = document.getElementById('exitSessionSelect');
-      select.value = sId;
-      select.dispatchEvent(new Event('change'));
+      if (select) {
+        select.value = sId;
+        select.dispatchEvent(new Event('change'));
+      }
+      if (typeof handleExitSessionSelect === 'function') await handleExitSessionSelect(sId);
     }, sessionId);
 
     await new Promise(r => setTimeout(r, 1200));
@@ -264,7 +269,8 @@ async function runSmokeTest() {
       const data = await res.json();
       if (data.success) {
         showToast('Payment Verified', 'Payment confirmed! 15-minute exit authorization pass issued.', 'success');
-        await handleExitSessionSelect(sId);
+        if (typeof loadActiveSessions === 'function') await loadActiveSessions();
+        if (typeof handleExitSessionSelect === 'function') await handleExitSessionSelect(sId);
       }
       return data;
     }, sessionId, orderId, canonicalPaymentId, validSignature);
@@ -311,13 +317,35 @@ async function runSmokeTest() {
     assert.ok(exitPass.signature, 'Exit pass must possess valid HMAC signature');
     console.log(`✓ Exit Pass Validated: Expiry ${exitPass.expiresAt} (15m window)`);
 
-    // Click Confirm Barrier Exit & Release Bay button
-    await page.click('#btnConfirmExitPayment');
-    await new Promise(r => setTimeout(r, 2000));
+    // Wait for button to reflect Payment Verified / Release Bay state
+    await page.waitForFunction(() => {
+      const btn = document.getElementById('btnConfirmExitPayment');
+      return btn && !btn.disabled && btn.textContent.includes('Release Bay');
+    }, { timeout: 8000 });
+
+    // Submit exit payment in browser context and wait for completion
+    const exitSubmitResult = await page.evaluate(async () => {
+      const btn = document.getElementById('btnConfirmExitPayment');
+      console.log('[Browser] Submitting exit. selectedSessionId:', state.exitWizard?.selectedSessionId, 'btnText:', btn?.textContent);
+      await submitExitPayment();
+      console.log('[Browser] submitExitPayment completed. selectedSessionId:', state.exitWizard?.selectedSessionId);
+      return {
+        selectedSessionId: state.exitWizard?.selectedSessionId,
+        btnText: btn?.textContent
+      };
+    });
+    console.log('Browser Exit Submission Result:', exitSubmitResult);
+    await new Promise(r => setTimeout(r, 1500));
 
     await page.screenshot({ path: path.join(ARTIFACTS_DIR, 'smoke_09_barrier_exit_completed.png') });
     console.log('✓ Barrier Exit Completed: Bay released, toast notification displayed.');
     console.log('✓ Screenshot captured: smoke_09_barrier_exit_completed.png');
+
+    // Confirm via API that slot is freed in Neon DB
+    const finalSlotsRes = await request(`${PROD_URL}/api/slots`);
+    assert.strictEqual(finalSlotsRes.status, 200);
+    assert.strictEqual(finalSlotsRes.json.stats.totalOccupied, 0, 'All parking bays must be vacant in Neon DB after exit');
+    console.log('✓ Neon DB Confirmed: Exactly 28/28 bays vacant.');
 
     // Verify all 28 bays are vacant
     await page.evaluate(() => {

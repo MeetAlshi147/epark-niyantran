@@ -197,12 +197,14 @@ function handleRoute() {
 
   // Auto-populate & synchronize exit terminal on navigation
   if (route === 'exit') {
-    populateExitSessionSelect();
-    if (state.exitWizard.selectedSessionId) {
-      handleExitSessionSelect(state.exitWizard.selectedSessionId);
-    } else if (state.activeSessions.length > 0) {
-      handleExitSessionSelect(state.activeSessions[0].session_id);
-    }
+    loadActiveSessions().then(() => {
+      populateExitSessionSelect();
+      if (state.exitWizard.selectedSessionId) {
+        handleExitSessionSelect(state.exitWizard.selectedSessionId);
+      } else if (state.activeSessions.length > 0) {
+        handleExitSessionSelect(state.activeSessions[0].session_id);
+      }
+    });
   }
 
   // Close mobile sidebar on route switch
@@ -1394,8 +1396,17 @@ function quickExitSession(sessionId) {
 }
 
 async function handleExitSessionSelect(sessionId) {
+  if (!sessionId) {
+    document.getElementById('exitSessionDetails')?.classList.add('hidden');
+    state.exitWizard.selectedSessionId = null;
+    return;
+  }
   state.exitWizard.selectedSessionId = sessionId;
-  const session = state.activeSessions.find(s => s.session_id === sessionId);
+  let session = state.activeSessions.find(s => s.session_id === sessionId);
+  if (!session) {
+    await loadActiveSessions();
+    session = state.activeSessions.find(s => s.session_id === sessionId);
+  }
   if (!session) return;
 
   const select = document.getElementById('exitSessionSelect');
