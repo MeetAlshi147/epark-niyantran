@@ -1,0 +1,156 @@
+name: Execute PostgreSQL Production Traffic Cutover
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform: inspect, shift_traffic, or rollback'
+        required: true
+        type: choice
+        default: 'inspect'
+        options:
+          - 'inspect'
+          - 'shift_traffic'
+          - 'rollback'
+      target_percent:
+        description: 'Traffic percentage to route to Target PostgreSQL revision (0, 10, 50, 100)'
+        required: true
+        type: choice
+        default: '10'
+        options:
+          - '0'
+          - '10'
+          - '50'
+          - '100'
+      target_revision:
+        description: 'Target PostgreSQL Revision Name'
+        required: true
+        default: 'epark-niyantran-00035-qul'
+      rollback_revision:
+        description: 'Rollback SQLite Revision Name'
+        required: true
+        default: 'epark-niyantran-00028-qrp'
+      confirm_authorization:
+        description: 'Type "AUTHORIZED_CUTOVER" to confirm traffic shift'
+        required: true
+        default: 'AUTHORIZED_CUTOVER'
+
+concurrency:
+  group: production-traffic-cutover
+  cancel-in-progress: false
+
+jobs:
+  cutover:
+    name: Execute Production Traffic Management
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Authenticate to Google Cloud via WIF
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER || vars.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT || vars.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Preflight Traffic & Revisions Inspection
+        run: |
+          SERVICE="epark-niyantran"
+          REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
+          PROJECT="${{ vars.GCP_PROJECT_ID }}"
+
+          echo "================================================================="
+          echo "PREFLIGHT: Inspecting Cloud Run Service Traffic & Revisions"
+          echo "================================================================="
+          gcloud run services describe "$SERVICE" \
+            --region="$REGION" \
+            --project="$PROJECT" \
+            --format="table(status.traffic)"
+
+          echo "================================================================="
+          echo "Target Revision Details (${{ github.event.inputs.target_revision }})"
+          echo "================================================================="
+          gcloud run revisions describe "${{ github.event.inputs.target_revision }}" \
+            --region="$REGION" \
+            --project="$PROJECT" \
+            --format="yaml(metadata.name,status.conditions,spec.containers[0].env)" || echo "Target revision lookup failed"
+
+      - name: Execute Controlled Traffic Cutover (Gradual Shift)
+        if: github.event.inputs.action == 'shift_traffic' && github.event.inputs.confirm_authorization == 'AUTHORIZED_CUTOVER'
+        run: |
+          SERVICE="epark-niyantran"
+          REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
+          TARGET_REV="${{ github.event.inputs.target_revision }}"
+          ROLLBACK_REV="${{ github.event.inputs.rollback_revision }}"
+          TARGET_PCT="${{ github.event.inputs.target_percent }}"
+          REMAINING_PCT=$((100 - TARGET_PCT))
+
+          echo "================================================================="
+          echo "EXECUTING TRAFFIC SHIFT:"
+          echo "Target PostgreSQL Revision ($TARGET_REV): $TARGET_PCT%"
+          echo "Rollback SQLite Revision    ($ROLLBACK_REV): $REMAINING_PCT%"
+          echo "================================================================="
+
+          if [ "$TARGET_PCT" -eq 100 ]; then
+            # 100% to target revision, while keeping previous revision available for rollback
+            gcloud run services update-traffic "$SERVICE" \
+              --region="$REGION" \
+              --to-revisions="${TARGET_REV}=100"
+          elif [ "$TARGET_PCT" -eq 0 ]; then
+            # 100% to rollback revision
+            gcloud run services update-traffic "$SERVICE" \
+              --region="$REGION" \
+              --to-revisions="${ROLLBACK_REV}=100"
+          else
+            # Split traffic between target and rollback revisions
+            gcloud run services update-traffic "$SERVICE" \
+              --region="$REGION" \
+              --to-revisions="${TARGET_REV}=${TARGET_PCT},${ROLLBACK_REV}=${REMAINING_PCT}"
+          fi
+
+          echo "Traffic update command executed successfully."
+
+      - name: Execute Immediate Rollback
+        if: github.event.inputs.action == 'rollback'
+        run: |
+          SERVICE="epark-niyantran"
+          REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
+          ROLLBACK_REV="${{ github.event.inputs.rollback_revision }}"
+
+          echo "================================================================="
+          echo "EXECUTING IMMEDIATE ROLLBACK TO: $ROLLBACK_REV (100% Traffic)"
+          echo "================================================================="
+          gcloud run services update-traffic "$SERVICE" \
+            --region="$REGION" \
+            --to-revisions="${ROLLBACK_REV}=100"
+
+      - name: Post-Shift Traffic & Health Verification
+        run: |
+          SERVICE="epark-niyantran"
+          REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
+          PROJECT="${{ vars.GCP_PROJECT_ID }}"
+
+          echo "================================================================="
+          echo "POST-ACTION: Current Cloud Run Service Traffic Allocation"
+          echo "================================================================="
+          gcloud run services describe "$SERVICE" \
+            --region="$REGION" \
+            --project="$PROJECT" \
+            --format="table(status.traffic)"
+
+          echo "================================================================="
+          echo "Live Serving Base URL:"
+          echo "================================================================="
+          gcloud run services describe "$SERVICE" \
+            --region="$REGION" \
+            --project="$PROJECT" \
+            --format="value(status.url)"
