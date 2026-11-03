@@ -133,7 +133,7 @@ jobs:
           ' || true)
 
           REMOVE_LIST=()
-          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE; do
+          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET; do
             if echo "$LITERAL_VARS" | grep -qx "$var_name"; then
               echo "  Found literal env var conflicting with secret transition: $var_name"
               REMOVE_LIST+=("$var_name")
@@ -173,6 +173,9 @@ jobs:
             DATABASE_URL=epark-database-url:latest
             PII_HASH_SALT=epark-pii-hash-salt:latest
             EXIT_PASS_SECRET=epark-pii-hash-salt:latest
+            RAZORPAY_KEY_ID=epark-razorpay-key-id:latest
+            RAZORPAY_KEY_SECRET=epark-razorpay-key-secret:latest
+            RAZORPAY_WEBHOOK_SECRET=epark-razorpay-webhook-secret:latest
           env_vars: |
             GCP_PROJECT_ID=epark-niyantran-2026
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026
@@ -186,9 +189,6 @@ jobs:
             AUTO_MIGRATE=false
             NODE_ENV=production
             RAZORPAY_MODE=test
-            RAZORPAY_KEY_ID=rzp_test_epark_sandbox_2026
-            RAZORPAY_KEY_SECRET=rzp_sec_sandbox_epark_niyantran_2026_testkey
-            RAZORPAY_WEBHOOK_SECRET=rzp_whsec_sandbox_epark_niyantran_2026_testkey
 
       - name: Resolve Canary Revision Target URL
         id: resolve_target

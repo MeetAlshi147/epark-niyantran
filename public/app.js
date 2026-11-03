@@ -1512,31 +1512,72 @@ async function submitExitPayment() {
           order_id: orderData.orderId,
           handler: async function (response) {
             showToast('Verifying', 'Verifying Razorpay payment...', 'info');
-            const verifyRes = await fetch('/api/payments/razorpay/verify', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                session_id: sessionId,
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_signature: response.razorpay_signature
-              })
-            });
-            const verifyData = await verifyRes.json();
-            if (verifyData.success) {
-              showToast('Payment Verified', 'Payment confirmed! 15-minute exit authorization pass issued.', 'success');
-              await handleExitSessionSelect(sessionId);
-            } else {
-              showToast('Payment Error', verifyData.error || 'Verification failed', 'error');
+            if (confirmBtn) {
+              confirmBtn.disabled = true;
+              confirmBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Verifying Payment...</span>';
+              initIcons();
+            }
+            try {
+              const verifyRes = await fetch('/api/payments/razorpay/verify', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  session_id: sessionId,
+                  razorpay_order_id: response.razorpay_order_id,
+                  razorpay_payment_id: response.razorpay_payment_id,
+                  razorpay_signature: response.razorpay_signature
+                })
+              });
+              const verifyData = await verifyRes.json();
+              if (verifyData.success) {
+                showToast('Payment Verified', 'Payment confirmed! 15-minute exit authorization pass issued.', 'success');
+                await handleExitSessionSelect(sessionId);
+              } else {
+                showToast('Payment Error', verifyData.error || 'Verification failed', 'error');
+                if (confirmBtn) {
+                  confirmBtn.disabled = false;
+                  confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+                  confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
+                  initIcons();
+                }
+              }
+            } catch (vErr) {
+              showToast('Verification Network Error', vErr.message, 'error');
+              if (confirmBtn) {
+                confirmBtn.disabled = false;
+                confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+                confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
+                initIcons();
+              }
             }
           },
           prefill: {
             name: 'Citizen Driver',
             contact: '+919800000000'
           },
-          theme: { color: '#2563eb' }
+          theme: { color: '#2563eb' },
+          modal: {
+            ondismiss: function () {
+              if (confirmBtn && !confirmBtn.innerHTML.includes('Payment Verified')) {
+                confirmBtn.disabled = false;
+                confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+                confirmBtn.innerHTML = `<i data-lucide="credit-card" class="w-4 h-4"></i><span>Pay ₹${billData.invoice.totalAmount.toFixed(2)} & Authorize Exit</span>`;
+                initIcons();
+              }
+            }
+          }
         };
         const rzp = new window.Razorpay(options);
+        rzp.on('payment.failed', function (response) {
+          const failDesc = response.error?.description || response.error?.reason || 'Payment declined by bank / gateway';
+          showToast('Payment Failed', failDesc + '. You can retry.', 'error');
+          if (confirmBtn) {
+            confirmBtn.disabled = false;
+            confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+            confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
+            initIcons();
+          }
+        });
         rzp.open();
         return;
       } else {

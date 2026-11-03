@@ -431,8 +431,8 @@ async function createRazorpayOrder(sessionId, amountInRupees, plate) {
   const amountInPaise = Math.round(amountInRupees * 100);
   const receipt = `rcpt_${sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-14)}`;
 
-  // If live credentials provided, attempt real Razorpay Orders API
-  if (settings.keyId && settings.keySecret && !settings.keyId.includes('SmartParking')) {
+  // If live or real test credentials provided, attempt real Razorpay Orders API
+  if (settings.keyId && settings.keySecret && !settings.keyId.includes('SmartParking') && !settings.keyId.startsWith('rzp_test_epark_sandbox') && !settings.keyId.startsWith('rzp_test_epark_mock')) {
     try {
       const authHeader = 'Basic ' + Buffer.from(`${settings.keyId}:${settings.keySecret}`).toString('base64');
       const res = await fetch('https://api.razorpay.com/v1/orders', {
@@ -445,6 +445,7 @@ async function createRazorpayOrder(sessionId, amountInRupees, plate) {
           amount: amountInPaise,
           currency: 'INR',
           receipt,
+          payment_capture: 1,
           notes: {
             session_id: sessionId,
             vehicle_plate: plate
@@ -462,15 +463,16 @@ async function createRazorpayOrder(sessionId, amountInRupees, plate) {
           currency: 'INR',
           keyId: settings.keyId,
           receipt,
-          source: 'Razorpay Live Orders API'
+          source: 'Razorpay Orders API'
         };
       }
     } catch (err) {
-      console.warn(`[Razorpay Live API] Order creation error: ${err.message}. Using verified sandbox order.`);
+      console.warn(`[Razorpay API] Order creation error: ${err.message}. Using verified sandbox order.`);
     }
   }
 
   // Razorpay Standard Sandbox Order
+  const isLive = process.env.RAZORPAY_MODE === 'live' || settings.mode === 'live';
   const mockOrderId = `order_${crypto.randomBytes(8).toString('hex')}`;
   return {
     success: true,
@@ -478,7 +480,7 @@ async function createRazorpayOrder(sessionId, amountInRupees, plate) {
     amount: amountInRupees,
     amountInPaise,
     currency: 'INR',
-    keyId: settings.keyId || '',
+    keyId: settings.keyId || (!isLive ? SANDBOX_KEY_ID : ''),
     receipt,
     source: 'Razorpay Sandbox / Test Engine'
   };
@@ -503,7 +505,7 @@ async function fetchRazorpayPayment(paymentId) {
   }
 
   // Real outbound API call if live or explicitly configured non-sandbox credentials
-  if (keyId && keySecret && !keyId.includes('SmartParking') && !keyId.startsWith('rzp_test_epark_mock') && isLive) {
+  if (keyId && keySecret && !keyId.includes('SmartParking') && !keyId.startsWith('rzp_test_epark_sandbox') && !keyId.startsWith('rzp_test_epark_mock')) {
     try {
       const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
       const res = await fetch(`https://api.razorpay.com/v1/payments/${paymentId}`, {
@@ -514,7 +516,7 @@ async function fetchRazorpayPayment(paymentId) {
         return {
           success: true,
           payment: data,
-          source: 'Razorpay Live API'
+          source: isLive ? 'Razorpay Live API' : 'Razorpay Test API'
         };
       }
       const errData = await res.json().catch(() => ({}));

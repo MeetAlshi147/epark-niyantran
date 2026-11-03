@@ -918,6 +918,277 @@ test('Scenario 17: Payment Identity Invariant — Single Canonical Payment ID ac
   await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
 });
 
+test('Scenario 18: Failed Test Payment is strictly rejected at verification, records no verified payment, and blocks exit gate (HTTP 402)', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-FAIL-' + Date.now();
+  const plate = 'MH12FA' + randSuffix;
+  const slotId = '4W-06';
+  const entryTime = new Date(Date.now() - 45 * 60 * 1000).toISOString();
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  const orderRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  assert.strictEqual(orderRes.statusCode, 200);
+  const orderId = orderRes.body.orderId;
+
+  const failedPayId = 'pay_failed_declined_' + Date.now();
+  const failedSig = computeTestSignature(orderId, failedPayId);
+  const verifyRes = await makeRequest('POST', '/api/payments/razorpay/verify', {
+    session_id: sessId,
+    razorpay_order_id: orderId,
+    razorpay_payment_id: failedPayId,
+    razorpay_signature: failedSig
+  });
+  assert.strictEqual(verifyRes.statusCode, 400, 'Verification must return HTTP 400 for failed payment');
+  assert.strictEqual(verifyRes.body.success, false);
+  assert.ok(verifyRes.body.error.includes('not captured'), 'Error must indicate payment is not captured');
+
+  const sessAfter = await db.get('SELECT status FROM sessions WHERE session_id = ?', sessId);
+  assert.strictEqual(sessAfter.status, 'ACTIVE', 'Session must remain ACTIVE after failed payment');
+  const verifiedPayment = await db.get("SELECT * FROM payments WHERE session_id = ? AND status = 'SUCCESS'", sessId);
+  assert.strictEqual(verifiedPayment, undefined, 'No verified payment must exist');
+
+  const exitRes = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {});
+  assert.strictEqual(exitRes.statusCode, 402, 'Exit gate must reject vehicle exit when payment failed');
+  assert.strictEqual(exitRes.body.success, false);
+  assert.strictEqual(exitRes.body.requires_payment, true);
+
+  const slotAfter = await db.get('SELECT is_occupied FROM slots WHERE slot_id = ?', slotId);
+  assert.strictEqual(slotAfter.is_occupied, 1, 'Bay must remain occupied after failed payment');
+
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 19: Retry after Failed Payment successfully completes, updates database, issues exit pass, and frees bay', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-RETRY-' + Date.now();
+  const plate = 'MH12RE' + randSuffix;
+  const slotId = '4W-07';
+  const entryTime = new Date(Date.now() - 45 * 60 * 1000).toISOString();
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  const order1 = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  const failPayId = 'pay_declined_retry_' + Date.now();
+  await makeRequest('POST', '/api/payments/razorpay/verify', {
+    session_id: sessId,
+    razorpay_order_id: order1.body.orderId,
+    razorpay_payment_id: failPayId,
+    razorpay_signature: computeTestSignature(order1.body.orderId, failPayId)
+  });
+
+  const succPayId = 'pay_succ_retry_' + Date.now();
+  const verifyRes = await makeRequest('POST', '/api/payments/razorpay/verify', {
+    session_id: sessId,
+    razorpay_order_id: order1.body.orderId,
+    razorpay_payment_id: succPayId,
+    razorpay_signature: computeTestSignature(order1.body.orderId, succPayId)
+  });
+  assert.strictEqual(verifyRes.statusCode, 200, 'Retry payment must succeed');
+  assert.strictEqual(verifyRes.body.success, true);
+  assert.ok(verifyRes.body.exit_pass, 'Exit authorization pass must be issued on retry');
+
+  const sessPaid = await db.get('SELECT status FROM sessions WHERE session_id = ?', sessId);
+  assert.strictEqual(sessPaid.status, 'PAID');
+
+  const exitRes = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {});
+  assert.strictEqual(exitRes.statusCode, 200);
+  assert.strictEqual(exitRes.body.status, 'COMPLETED');
+  assert.strictEqual(exitRes.body.slot_freed, slotId);
+
+  const slotFreed = await db.get('SELECT is_occupied FROM slots WHERE slot_id = ?', slotId);
+  assert.strictEqual(slotFreed.is_occupied, 0);
+
+  await db.run('DELETE FROM notifications WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM evidence WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 20: Duplicate bay release on an already completed session is idempotent and preserves inventory', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-DUP-EXIT-' + Date.now();
+  const plate = 'MH12DX' + randSuffix;
+  const slotId = '4W-08';
+  const entryTime = new Date(Date.now() - 50 * 60 * 1000).toISOString();
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  const orderRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  const payId = 'pay_dup_exit_' + Date.now();
+  await makeRequest('POST', '/api/payments/razorpay/verify', {
+    session_id: sessId,
+    razorpay_order_id: orderRes.body.orderId,
+    razorpay_payment_id: payId,
+    razorpay_signature: computeTestSignature(orderRes.body.orderId, payId)
+  });
+
+  const exit1 = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {});
+  assert.strictEqual(exit1.statusCode, 200);
+  assert.strictEqual(exit1.body.status, 'COMPLETED');
+  assert.strictEqual(exit1.body.slot_freed, slotId);
+
+  const exit2 = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {});
+  assert.strictEqual(exit2.statusCode, 200);
+  assert.strictEqual(exit2.body.idempotent, true);
+  assert.strictEqual(exit2.body.status, 'COMPLETED');
+  assert.strictEqual(exit2.body.slot_freed, slotId);
+
+  await db.run('DELETE FROM notifications WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM evidence WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 21: Client amount tampering during order creation is rejected with HTTP 400 (Never trust browser amount)', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-TAMPER-' + Date.now();
+  const plate = 'MH12TM' + randSuffix;
+  const slotId = '4W-09';
+  const entryTime = new Date(Date.now() - 40 * 60 * 1000).toISOString();
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  const tamperRes = await makeRequest('POST', '/api/payments/razorpay/order', {
+    session_id: sessId,
+    amount: 1
+  });
+  assert.strictEqual(tamperRes.statusCode, 400, 'Tampered amount must be rejected with HTTP 400');
+  assert.strictEqual(tamperRes.body.success, false);
+  assert.ok(tamperRes.body.error.includes('Invalid payment amount'));
+
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 22: Webhook payment.failed event records failed payment, preserves active session, and blocks exit gate', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-WH-FAIL-' + Date.now();
+  const plate = 'MH12WF' + randSuffix;
+  const slotId = '4W-10';
+  const entryTime = new Date(Date.now() - 50 * 60 * 1000).toISOString();
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  const orderRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  const orderId = orderRes.body.orderId;
+  const failPayId = 'pay_wh_failed_' + Date.now();
+
+  const failPayload = JSON.stringify({
+    event: 'payment.failed',
+    payload: {
+      payment: {
+        entity: {
+          id: failPayId,
+          amount: 10000,
+          currency: 'INR',
+          order_id: orderId,
+          status: 'failed',
+          notes: { session_id: sessId }
+        }
+      }
+    }
+  });
+  const failSig = crypto.createHmac('sha256', TEST_RAZORPAY_SECRET).update(failPayload).digest('hex');
+  const whRes = await makeRequest('POST', '/api/payments/webhook', failPayload, { 'x-razorpay-signature': failSig });
+  assert.strictEqual(whRes.statusCode, 200);
+
+  const payRow = await db.get('SELECT status, reconciliation_status FROM payments WHERE payment_id = ?', failPayId);
+  assert.strictEqual(payRow.status, 'FAILED');
+  assert.strictEqual(payRow.reconciliation_status, 'FAILED');
+
+  const sessRow = await db.get('SELECT status FROM sessions WHERE session_id = ?', sessId);
+  assert.strictEqual(sessRow.status, 'ACTIVE');
+
+  const exitRes = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {});
+  assert.strictEqual(exitRes.statusCode, 402);
+
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 23: Complete Payment & Session Entity Persistence Validation in Database', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-PERSIST-' + Date.now();
+  const plate = 'MH12PS' + randSuffix;
+  const slotId = '4W-11';
+  const entryTime = new Date(Date.now() - 40 * 60 * 1000).toISOString();
+
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  const orderRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  const payId = 'pay_persist_' + Date.now();
+  const verifyRes = await makeRequest('POST', '/api/payments/razorpay/verify', {
+    session_id: sessId,
+    razorpay_order_id: orderRes.body.orderId,
+    razorpay_payment_id: payId,
+    razorpay_signature: computeTestSignature(orderRes.body.orderId, payId)
+  });
+  assert.strictEqual(verifyRes.statusCode, 200);
+
+  const paymentRow = await db.get('SELECT * FROM payments WHERE payment_id = ?', payId);
+  assert.ok(paymentRow);
+  assert.strictEqual(paymentRow.session_id, sessId);
+  assert.strictEqual(paymentRow.vehicle_plate, plate);
+  assert.strictEqual(paymentRow.provider_ref, orderRes.body.orderId);
+  assert.strictEqual(paymentRow.amount, 100);
+  assert.strictEqual(paymentRow.status, 'SUCCESS');
+  assert.strictEqual(paymentRow.reconciliation_status, 'VERIFIED');
+  assert.ok(paymentRow.confirmation_timestamp);
+
+  const orderRow = await db.get('SELECT * FROM payments WHERE payment_id = ?', 'ORDER-' + orderRes.body.orderId);
+  assert.ok(orderRow);
+  assert.strictEqual(orderRow.reconciliation_status, 'RECONCILED');
+
+  const auditRows = await db.all("SELECT * FROM audit_events WHERE entity_id = ? OR reason LIKE ?", payId, `%${payId}%`);
+  assert.ok(auditRows.length > 0, 'Audit trail must record payment verification');
+
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
 test('TEARDOWN: Stop test server', async () => {
   await new Promise(r => server.close(r));
 });
