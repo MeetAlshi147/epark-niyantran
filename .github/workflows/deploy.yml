@@ -357,6 +357,7 @@ jobs:
 
           echo "✓ Verified probe target: $TARGET_URL"
           echo "target_url=$TARGET_URL" >> $GITHUB_OUTPUT
+          echo "revision_id=$REVISION_ID" >> $GITHUB_OUTPUT
 
       - name: Execute Post-Deployment Read-Only Health Verification on Canary Revision
         run: |
@@ -368,18 +369,19 @@ jobs:
       - name: Route Production Traffic (if 100% cutover requested)
         if: github.event.inputs.traffic_percent == '100'
         run: |
-          echo "Migrating 100% production traffic to new revision: ${{ steps.deploy.outputs.revision }}..."
+          TARGET_REV="${{ steps.resolve_target.outputs.revision_id || steps.deploy.outputs.revision }}"
+          echo "Migrating 100% production traffic to new revision: $TARGET_REV..."
           gcloud run services update-traffic ${{ vars.CLOUD_RUN_SERVICE_NAME || 'epark-niyantran' }} \
             --region=${{ vars.GCP_REGION || 'asia-south1' }} \
-            --to-revisions=${{ steps.deploy.outputs.revision }}=100
-          echo "✓ 100% traffic successfully routed to ${{ steps.deploy.outputs.revision }}."
+            --to-revisions=${TARGET_REV}=100
+          echo "✓ 100% traffic successfully routed to $TARGET_REV."
 
       - name: Deployment Summary & Rollback Reference
         run: |
           echo "=========================================================="
           echo "🎉 eParkNiyantran Cloud Run Revision Deployed Successfully!"
           echo "🌐 Revision URL:    ${{ steps.deploy.outputs.url }}"
-          echo "📦 Revision ID:     ${{ steps.deploy.outputs.revision }}"
+          echo "📦 Revision ID:     ${{ steps.resolve_target.outputs.revision_id || steps.deploy.outputs.revision }}"
           echo "🚦 Traffic Percent: ${{ github.event.inputs.traffic_percent }}%"
           echo "----------------------------------------------------------"
           echo "Immediate Rollback Command (Revert to prior revision):"
