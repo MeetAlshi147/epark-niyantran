@@ -311,10 +311,27 @@
           </button>
 
           <!-- Notifications Bell -->
-          <button id="btnNotificationsToggle" class="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-subtle)] relative transition" title="Notifications">
-            <i data-lucide="bell" class="w-4 h-4"></i>
-            <span class="w-2 h-2 rounded-full bg-blue-500 absolute top-1.5 right-1.5"></span>
-          </button>
+          <div class="relative">
+            <button id="btnNotificationsToggle" class="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-subtle)] relative transition" title="Notifications">
+              <i data-lucide="bell" class="w-4 h-4"></i>
+              <span id="notifBadgeDot" class="w-2 h-2 rounded-full bg-blue-500 absolute top-1.5 right-1.5"></span>
+            </button>
+
+            <!-- Notification Panel Dropdown -->
+            <div id="notificationPanel" class="hidden absolute right-0 top-full mt-2 w-80 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl z-50 overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
+                <span class="text-sm font-bold text-[var(--text-primary)]">Notifications</span>
+                <span id="notifUnreadBadge" class="text-[10px] font-bold bg-blue-500 text-white px-1.5 py-0.5 rounded-full hidden">0</span>
+              </div>
+              <div id="notifList" class="max-h-80 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+                <div class="px-4 py-6 text-center text-xs text-[var(--text-muted)]">No notifications yet</div>
+              </div>
+              <div class="px-4 py-2 border-t border-[var(--border-subtle)] flex justify-between items-center">
+                <button onclick="markAllNotifsRead()" class="text-[11px] text-blue-400 hover:text-blue-300 transition">Mark all as read</button>
+                <button onclick="clearAllNotifs()" class="text-[11px] text-[var(--text-muted)] hover:text-rose-400 transition">Clear all</button>
+              </div>
+            </div>
+          </div>
 
           <!-- Attendant Avatar Dropdown Trigger -->
           <div class="relative">
@@ -925,9 +942,14 @@
                 <p class="text-xs text-[var(--text-muted)]">Select active session, calculate duration &amp; tiered fee, and collect payment</p>
               </div>
 
-              <!-- Quick Exit Session Selector -->
-              <div class="flex items-center space-x-2">
-                <label class="text-xs font-semibold text-[var(--text-muted)]">Session:</label>
+              <!-- Quick Exit Session Selector + Search -->
+              <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <!-- Vehicle search for exit terminal -->
+                <div class="relative">
+                  <i data-lucide="search" class="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-2.5"></i>
+                  <input type="text" id="exitSearchInput" placeholder="Search plate / bay…" class="saas-input pl-8 pr-3 text-xs py-1.5 h-9 w-44 rounded-lg">
+                </div>
+                <label class="text-xs font-semibold text-[var(--text-muted)] self-center">Session:</label>
                 <select id="exitSessionSelect" class="saas-input text-xs py-1.5 h-9 w-60">
                   <option value="">-- Choose Active Session --</option>
                 </select>
@@ -1019,10 +1041,10 @@
 
                   <!-- Dynamic UPI QR Display Box -->
                   <div id="upiQrBox" class="p-3 rounded-xl bg-slate-950 border border-slate-800 flex flex-col items-center justify-center space-y-2">
-                    <div id="upiQrCodeContainer" class="w-28 h-28 bg-white p-2 rounded-lg flex items-center justify-center">
+                    <div id="upiQrCodeContainer" class="w-40 h-40 bg-white p-1 rounded-lg flex items-center justify-center overflow-hidden">
                       <!-- Injected via app.js -->
                     </div>
-                    <span class="text-[10px] text-slate-400 font-mono">Scan via GPay, PhonePe, or Paytm</span>
+                    <span class="text-[10px] text-slate-400 font-mono">Scan with PhonePe</span>
                   </div>
 
                   <button type="button" id="btnConfirmExitPayment" class="btn-success w-full py-3 text-sm font-bold shadow-lg">

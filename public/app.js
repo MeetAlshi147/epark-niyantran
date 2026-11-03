@@ -53,6 +53,8 @@ document.addEventListener('DOMContentLoaded', () => {
   initRouter();
   initSidebar();
   initGlobalSearch();
+  initExitSearch();
+  initNotifications();
   initEntryWorkflow();
   initExitWorkflow();
   initGridFilters();
@@ -265,6 +267,54 @@ function initGlobalSearch() {
         showToast('Search Match', `Found vehicle ${matched.vehicle_plate} in bay ${matched.slot_id}`, 'info');
       }
     });
+  }
+}
+
+// --- Exit View Vehicle Search ---
+function initExitSearch() {
+  const exitSearch = document.getElementById('exitSearchInput');
+  if (!exitSearch) return;
+
+  exitSearch.addEventListener('input', (e) => {
+    const q = e.target.value.trim().toUpperCase();
+    filterExitSessionSelect(q);
+  });
+
+  exitSearch.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      exitSearch.value = '';
+      filterExitSessionSelect('');
+    }
+  });
+}
+
+function filterExitSessionSelect(q) {
+  const select = document.getElementById('exitSessionSelect');
+  if (!select) return;
+
+  const currentVal = state.exitWizard.selectedSessionId || select.value;
+
+  const filtered = q
+    ? state.activeSessions.filter(s =>
+        s.vehicle_plate.toUpperCase().includes(q) ||
+        (s.slot_id || '').toUpperCase().includes(q) ||
+        (s.session_id || '').toUpperCase().includes(q)
+      )
+    : state.activeSessions;
+
+  select.innerHTML = '<option value="">-- Choose Active Session --</option>' +
+    filtered.map(s => `
+      <option value="${s.session_id}" ${s.session_id === currentVal ? 'selected' : ''}>
+        ${s.vehicle_plate} — ${s.slot_id} (${s.make_model || 'Vehicle'})${s.status === 'PENDING_PAYMENT' ? ' [Pending Payment]' : ''}
+      </option>
+    `).join('');
+
+  if (currentVal && filtered.some(s => s.session_id === currentVal)) {
+    select.value = currentVal;
+  }
+
+  if (q && filtered.length === 0) {
+    select.innerHTML = '<option value="">No match for "' + q + '"</option>';
   }
 }
 
@@ -1310,6 +1360,7 @@ async function submitEntryRegistration() {
 
     if (data.success && data.session) {
       showToast('Registration Confirmed', `Vehicle ${payload.plate} assigned to bay ${payload.slot_id}`, 'success');
+      notifyVehicleEntry(payload.plate, payload.slot_id);
       
       // Show printable receipt modal
       document.getElementById('rcptSessionId').textContent = data.session.session_id;
@@ -1338,6 +1389,141 @@ async function submitEntryRegistration() {
 
 function closeEntryReceiptModal() {
   document.getElementById('entryReceiptModal')?.classList.remove('open');
+}
+
+// --- Notification System ---
+
+// In-memory store for client-side notifications
+const notifStore = {
+  items: [],      // { id, type, title, body, time, read }
+  nextId: 1
+};
+
+const NOTIF_ICONS = {
+  entry:   { icon: 'car',           badge: 'bg-emerald-500', label: 'Entry' },
+  payment: { icon: 'credit-card',   badge: 'bg-blue-500',    label: 'Payment' },
+  overdue: { icon: 'clock',         badge: 'bg-amber-500',   label: 'Overdue' },
+  alert:   { icon: 'shield-alert',  badge: 'bg-rose-500',    label: 'Alert' },
+  exit:    { icon: 'log-out',       badge: 'bg-purple-500',  label: 'Exit' },
+};
+
+function pushNotification(type, title, body) {
+  const item = {
+    id: notifStore.nextId++,
+    type,
+    title,
+    body,
+    time: new Date(),
+    read: false
+  };
+  notifStore.items.unshift(item);
+  // Cap at 50 notifications
+  if (notifStore.items.length > 50) notifStore.items.length = 50;
+  renderNotificationPanel();
+}
+
+function renderNotificationPanel() {
+  const list = document.getElementById('notifList');
+  const badge = document.getElementById('notifUnreadBadge');
+  const dot   = document.getElementById('notifBadgeDot');
+  if (!list) return;
+
+  const unread = notifStore.items.filter(n => !n.read).length;
+
+  if (badge) {
+    badge.textContent = unread;
+    badge.classList.toggle('hidden', unread === 0);
+  }
+  if (dot) {
+    dot.classList.toggle('hidden', unread === 0);
+  }
+
+  if (notifStore.items.length === 0) {
+    list.innerHTML = '<div class="px-4 py-6 text-center text-xs text-[var(--text-muted)]">No notifications yet</div>';
+    return;
+  }
+
+  list.innerHTML = notifStore.items.map(n => {
+    const cfg = NOTIF_ICONS[n.type] || NOTIF_ICONS.alert;
+    const timeAgo = formatTimeAgo(n.time);
+    return `
+      <div class="px-4 py-3 flex items-start gap-3 ${n.read ? 'opacity-60' : ''} hover:bg-[var(--bg-surface-elevated)] transition cursor-default">
+        <div class="mt-0.5 w-7 h-7 rounded-full ${cfg.badge}/20 flex items-center justify-center flex-shrink-0">
+          <i data-lucide="${cfg.icon}" class="w-3.5 h-3.5 ${cfg.badge.replace('bg-', 'text-')}"></i>
+        </div>
+        <div class="flex-1 min-w-0">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-[var(--text-primary)] truncate">${escapeHtml(n.title)}</span>
+            <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${cfg.badge} text-white flex-shrink-0">${cfg.label}</span>
+          </div>
+          <p class="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-snug">${escapeHtml(n.body)}</p>
+          <span class="text-[10px] text-[var(--text-muted)]">${timeAgo}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  initIcons();
+}
+
+function formatTimeAgo(date) {
+  const secs = Math.floor((Date.now() - date) / 1000);
+  if (secs < 10) return 'Just now';
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ago`;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function markAllNotifsRead() {
+  notifStore.items.forEach(n => n.read = true);
+  renderNotificationPanel();
+}
+
+function clearAllNotifs() {
+  notifStore.items = [];
+  renderNotificationPanel();
+}
+
+function initNotifications() {
+  const btn   = document.getElementById('btnNotificationsToggle');
+  const panel = document.getElementById('notificationPanel');
+  if (!btn || !panel) return;
+
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isOpen = !panel.classList.contains('hidden');
+    panel.classList.toggle('hidden', isOpen);
+    if (!isOpen) {
+      // Mark all read when opening
+      markAllNotifsRead();
+    }
+  });
+
+  // Close when clicking outside
+  document.addEventListener('click', (e) => {
+    if (!panel.classList.contains('hidden') && !panel.contains(e.target) && e.target !== btn && !btn.contains(e.target)) {
+      panel.classList.add('hidden');
+    }
+  });
+}
+
+// Hook into existing flows to generate real notifications
+function notifyVehicleEntry(plate, slotId) {
+  pushNotification('entry', 'New vehicle entry', `${plate} registered. Bay ${slotId} assigned.`);
+}
+
+function notifyPaymentReceived(plate, amount, sessionId) {
+  pushNotification('payment', 'Payment received', `₹${amount} received for ${plate} (${sessionId}).`);
+}
+
+function notifyVehicleExit(plate, slotId) {
+  pushNotification('exit', 'Vehicle exited', `${plate} exited. Bay ${slotId} is now vacant.`);
 }
 
 // --- Exit & Billing Workflow ---
@@ -1457,25 +1643,8 @@ function generateUpiQrCode(plate, amount) {
   const container = document.getElementById('upiQrCodeContainer');
   if (!container) return;
 
-  // Clean SVG QR representation
-  container.innerHTML = `
-    <svg viewBox="0 0 100 100" class="w-full h-full">
-      <rect width="100" height="100" fill="#ffffff"/>
-      <rect x="5" y="5" width="30" height="30" fill="#000000"/>
-      <rect x="10" y="10" width="20" height="20" fill="#ffffff"/>
-      <rect x="15" y="15" width="10" height="10" fill="#000000"/>
-      <rect x="65" y="5" width="30" height="30" fill="#000000"/>
-      <rect x="70" y="10" width="20" height="20" fill="#ffffff"/>
-      <rect x="75" y="15" width="10" height="10" fill="#000000"/>
-      <rect x="5" y="65" width="30" height="30" fill="#000000"/>
-      <rect x="10" y="70" width="20" height="20" fill="#ffffff"/>
-      <rect x="15" y="75" width="10" height="10" fill="#000000"/>
-      <rect x="45" y="20" width="10" height="10" fill="#000000"/>
-      <rect x="40" y="45" width="20" height="20" fill="#2563eb"/>
-      <rect x="65" y="65" width="10" height="10" fill="#000000"/>
-      <rect x="80" y="80" width="15" height="15" fill="#000000"/>
-    </svg>
-  `;
+  // Display the real PhonePe QR code image
+  container.innerHTML = `<img src="/images/phonepe-qr.png" alt="PhonePe QR Code" class="w-full h-full object-contain rounded">`;
 }
 
 async function submitExitPayment() {
@@ -1585,6 +1754,9 @@ async function submitExitPayment() {
             const verifyData = await verifyRes.json();
             if (verifyData.success) {
               showToast('Payment Verified', 'Payment confirmed! 15-minute exit authorization pass issued.', 'success');
+              const verifiedPlate = billData?.invoice?.vehiclePlate || '';
+              const verifiedAmount = billData?.invoice?.totalAmount?.toFixed(2) || '0';
+              if (verifiedPlate) notifyPaymentReceived(verifiedPlate, verifiedAmount, sessionId);
               window.dispatchEvent(new CustomEvent('epark:payment-verified', {
                 detail: {
                   sessionId,
@@ -1718,6 +1890,9 @@ async function submitExitPayment() {
 
     if (data.success) {
       showToast('Exit Completed', `Barrier OPEN. Bay ${data.slot_freed || ''} released.`, 'success');
+      const exitedPlate = state.activeSessions.find(s => s.session_id === sessionId)?.vehicle_plate || '';
+      const exitedSlot  = data.slot_freed || '';
+      if (exitedPlate) notifyVehicleExit(exitedPlate, exitedSlot);
       state.exitWizard.selectedSessionId = null;
       await Promise.all([loadSlots(), loadActiveSessions(), loadReports()]);
       navigateTo('dashboard');
