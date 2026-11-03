@@ -74,6 +74,19 @@ jobs:
           echo "================================================================="
           gcloud secrets get-iam-policy epark-database-url --project="${{ vars.GCP_PROJECT_ID }}" --format="table(bindings)" || true
           gcloud secrets get-iam-policy epark-pii-hash-salt --project="${{ vars.GCP_PROJECT_ID }}" --format="table(bindings)" || true
+          gcloud secrets get-iam-policy razorpay-test-key-id --project="${{ vars.GCP_PROJECT_ID }}" --format="table(bindings)" || true
+          gcloud secrets get-iam-policy razorpay-test-key-secret --project="${{ vars.GCP_PROJECT_ID }}" --format="table(bindings)" || true
+          gcloud secrets get-iam-policy razorpay-test-webhook-secret --project="${{ vars.GCP_PROJECT_ID }}" --format="table(bindings)" || true
+
+      - name: Fetch Cloud Run Logs for epark-niyantran Canary
+        run: |
+          echo "================================================================="
+          echo "Recent Cloud Run Logs for Canary Revision epark-niyantran-00039-joq"
+          echo "================================================================="
+          gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="epark-niyantran" AND resource.labels.revision_name="epark-niyantran-00039-joq"' \
+            --limit=200 \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --format="table(timestamp,severity,textPayload)" || true
 
       - name: Pre-install Cloud Run Proxy Component
         run: |
