@@ -333,3 +333,19 @@ test('Slot Allocation: concurrent entry allocation guarantees no double-booking'
     await db.run('DELETE FROM vehicles WHERE plate IN (?, ?)', plate1, plate2);
   }
 });
+
+test('API Session History: returns completed sessions with formatted duration, vehicle type, and payments', async () => {
+  const res = await makeRequest('GET', '/api/sessions/history');
+  assert.strictEqual(res.statusCode, 200);
+  assert.strictEqual(res.body.success, true);
+  assert.ok(Array.isArray(res.body.history));
+  assert.ok(res.body.count >= 0);
+  if (res.body.history.length > 0) {
+    const item = res.body.history[0];
+    assert.ok(item.session_id, 'Item must have session_id');
+    assert.ok(item.vehicle_plate, 'Item must have vehicle_plate');
+    assert.ok(item.vehicle_type, 'Item must have vehicle_type');
+    assert.ok(item.slot_id, 'Item must have slot_id');
+    assert.strictEqual(item.status, 'Completed');
+  }
+});

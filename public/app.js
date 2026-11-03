@@ -22,6 +22,8 @@ const state = {
   activeSessions: [],
   exceptions: [],
   reports: {},
+  sessionHistory: [],
+  historyFilter: 'today',
   entryWizard: {
     step: 1,
     plate: '',
@@ -61,6 +63,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initExceptionsActions();
   initSettingsActions();
   initProfileDropdown();
+  initHistoryFilters();
 
   // Load initial backend telemetry
   loadBackendTelemetry();
@@ -68,6 +71,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Background polling intervals for real-time reactivity
   setInterval(loadSlots, 4000);
   setInterval(loadActiveSessions, 3000);
+  setInterval(loadSessionHistory, 8000);
   setInterval(loadReports, 10000);
   setInterval(loadExceptions, 8000);
   setInterval(updateLiveDurationTimers, 1000);
@@ -179,6 +183,7 @@ function handleRoute() {
       exit: 'Vehicle Exit & Billing',
       grid: 'Live Parking Grid',
       sessions: 'Active Parking Sessions',
+      history: 'Session History',
       reports: 'Reports & Revenue Analytics',
       exceptions: 'Exceptions & Bans Queue',
       settings: 'System Settings'
@@ -208,6 +213,10 @@ function handleRoute() {
         handleExitSessionSelect(state.activeSessions[0].session_id);
       }
     });
+  }
+
+  if (route === 'history' || route === 'dashboard') {
+    loadSessionHistory();
   }
 
   // Close mobile sidebar on route switch
@@ -323,6 +332,7 @@ async function loadBackendTelemetry() {
   await Promise.all([
     loadSlots(),
     loadActiveSessions(),
+    loadSessionHistory(),
     loadReports(),
     loadExceptions(),
     checkHealth()
@@ -739,6 +749,216 @@ function formatDuration(seconds) {
   if (h > 0) return `${h}h ${m}m ${s}s`;
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
+}
+
+// --- Session History Workflow ---
+async function loadSessionHistory() {
+  try {
+    const res = await fetch('/api/sessions/history');
+    const data = await res.json();
+    if (!data.success) return;
+
+    state.sessionHistory = data.history || [];
+
+    // Update sidebar badge
+    const badge = document.getElementById('sidebarHistoryBadge');
+    if (badge) {
+      badge.textContent = state.sessionHistory.length;
+      badge.classList.toggle('hidden', state.sessionHistory.length === 0);
+    }
+
+    renderDashboardHistoryTable();
+    renderHistoryPageTable();
+    updateHistoryMetrics();
+
+    // Set today's date in dashboard history card
+    const dateEl = document.getElementById('dashboardHistoryDateDisplay');
+    if (dateEl) {
+      dateEl.textContent = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    }
+  } catch (err) {
+    console.warn('Failed to load session history:', err);
+  }
+}
+
+function filterDashboardHistory(mode) {
+  state.historyFilter = mode;
+  const todayBtn = document.getElementById('dashHistoryFilterToday');
+  const yestBtn = document.getElementById('dashHistoryFilterYesterday');
+
+  if (todayBtn && yestBtn) {
+    if (mode === 'today') {
+      todayBtn.className = 'px-3 py-1 rounded-lg font-semibold bg-blue-600 text-white transition';
+      yestBtn.className = 'px-3 py-1 rounded-lg font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition';
+    } else {
+      yestBtn.className = 'px-3 py-1 rounded-lg font-semibold bg-blue-600 text-white transition';
+      todayBtn.className = 'px-3 py-1 rounded-lg font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition';
+    }
+  }
+  renderDashboardHistoryTable();
+}
+
+function formatHistoryDuration(seconds) {
+  if (!seconds || seconds <= 0) return '0m';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return `${m}m`;
+}
+
+function formatTimeOnly(dateStr) {
+  if (!dateStr) return '--:--';
+  try {
+    return new Date(dateStr).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+  } catch (_) {
+    return '--:--';
+  }
+}
+
+function renderDashboardHistoryTable() {
+  const tbody = document.getElementById('dashboardHistoryTbody');
+  if (!tbody) return;
+
+  let items = state.sessionHistory || [];
+  if (items.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="11" class="py-6 text-center text-slate-500">No completed sessions found.</td></tr>`;
+    return;
+  }
+
+  // Display top 5 for dashboard preview
+  tbody.innerHTML = items.slice(0, 5).map((s, idx) => `
+    <tr class="hover:bg-[var(--bg-surface-hover)] transition">
+      <td class="py-2.5 px-3 font-mono text-[var(--text-muted)]">${idx + 1}</td>
+      <td class="py-2.5 px-3 font-bold font-mono text-[var(--text-primary)]">${s.vehicle_plate}</td>
+      <td class="py-2.5 px-3 text-[var(--text-secondary)]">${s.vehicle_type || 'Car (4W)'}</td>
+      <td class="py-2.5 px-3 font-mono font-semibold text-blue-500">${s.slot_id}</td>
+      <td class="py-2.5 px-3 text-[var(--text-muted)]">${formatTimeOnly(s.entry_time)}</td>
+      <td class="py-2.5 px-3 text-[var(--text-muted)]">${formatTimeOnly(s.exit_time)}</td>
+      <td class="py-2.5 px-3 font-mono font-medium text-[var(--text-secondary)]">${formatHistoryDuration(s.duration_seconds)}</td>
+      <td class="py-2.5 px-3 font-bold text-[var(--text-primary)]">₹${Number(s.fee || 0).toFixed(0)}</td>
+      <td class="py-2.5 px-3 text-[var(--text-secondary)]">${s.payment_method || 'UPI'}</td>
+      <td class="py-2.5 px-3">
+        <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Completed</span>
+      </td>
+      <td class="py-2.5 px-3 text-right">
+        <button onclick="viewHistoryReceipt('${s.session_id}')" class="p-1.5 rounded-lg text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 border border-blue-500/20 transition" title="View & Print Receipt">
+          <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
+        </button>
+      </td>
+    </tr>
+  `).join('');
+
+  initIcons();
+}
+
+function renderHistoryPageTable() {
+  const tbody = document.getElementById('historyPageTbody');
+  if (!tbody) return;
+
+  const search = (document.getElementById('historyFilterInput')?.value || '').trim().toUpperCase();
+  const payFilter = document.getElementById('historyPaymentFilterSelect')?.value || 'ALL';
+  const catFilter = document.getElementById('historyCategoryFilterSelect')?.value || 'ALL';
+
+  let items = (state.sessionHistory || []).filter(s => {
+    if (search && !s.vehicle_plate.includes(search) && !s.slot_id.includes(search) && !s.session_id.includes(search)) {
+      return false;
+    }
+    if (payFilter !== 'ALL') {
+      const pm = (s.payment_method || '').toUpperCase();
+      if (payFilter === 'UPI' && !pm.includes('UPI')) return false;
+      if (payFilter === 'CARD' && !pm.includes('CARD') && !pm.includes('RAZORPAY')) return false;
+      if (payFilter === 'CASH' && !pm.includes('CASH')) return false;
+      if (payFilter === 'FREE' && Number(s.fee) > 0) return false;
+    }
+    if (catFilter !== 'ALL') {
+      if (catFilter === '4W' && !s.vehicle_type.includes('4W')) return false;
+      if (catFilter === '2W' && !s.vehicle_type.includes('2W')) return false;
+    }
+    return true;
+  });
+
+  if (items.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="11" class="py-8 text-center text-slate-500">No session history matches the selected filters.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = items.map((s, idx) => `
+    <tr class="hover:bg-[var(--bg-surface-hover)] transition">
+      <td class="py-2.5 px-3 font-mono text-[var(--text-muted)]">${idx + 1}</td>
+      <td class="py-2.5 px-3 font-bold font-mono text-[var(--text-primary)]">${s.vehicle_plate}</td>
+      <td class="py-2.5 px-3 text-[var(--text-secondary)]">${s.vehicle_type || 'Car (4W)'}</td>
+      <td class="py-2.5 px-3 font-mono font-semibold text-blue-500">${s.slot_id}</td>
+      <td class="py-2.5 px-3 text-[var(--text-muted)]">${formatTimeOnly(s.entry_time)}</td>
+      <td class="py-2.5 px-3 text-[var(--text-muted)]">${formatTimeOnly(s.exit_time)}</td>
+      <td class="py-2.5 px-3 font-mono font-medium text-[var(--text-secondary)]">${formatHistoryDuration(s.duration_seconds)}</td>
+      <td class="py-2.5 px-3 font-bold text-[var(--text-primary)]">₹${Number(s.fee || 0).toFixed(0)}</td>
+      <td class="py-2.5 px-3 text-[var(--text-secondary)]">${s.payment_method || 'UPI'}</td>
+      <td class="py-2.5 px-3">
+        <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Completed</span>
+      </td>
+      <td class="py-2.5 px-3 text-right">
+        <button onclick="viewHistoryReceipt('${s.session_id}')" class="p-1.5 rounded-lg text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 border border-blue-500/20 transition" title="View & Print Receipt">
+          <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
+        </button>
+      </td>
+    </tr>
+  `).join('');
+
+  initIcons();
+}
+
+function updateHistoryMetrics() {
+  const items = state.sessionHistory || [];
+  const countEl = document.getElementById('metricHistoryCount');
+  const revEl = document.getElementById('metricHistoryRevenue');
+  const durEl = document.getElementById('metricHistoryAvgDuration');
+  const digiEl = document.getElementById('metricHistoryDigitalRate');
+
+  if (countEl) countEl.textContent = items.length;
+  if (revEl) {
+    const total = items.reduce((sum, s) => sum + Number(s.fee || 0), 0);
+    revEl.textContent = `₹${total.toFixed(0)}`;
+  }
+  if (durEl) {
+    const avgSec = items.length > 0 ? Math.round(items.reduce((sum, s) => sum + Number(s.duration_seconds || 0), 0) / items.length) : 0;
+    durEl.textContent = formatHistoryDuration(avgSec);
+  }
+  if (digiEl) {
+    const digitalCount = items.filter(s => (s.payment_method || '').toUpperCase() !== 'CASH').length;
+    const rate = items.length > 0 ? Math.round((digitalCount / items.length) * 100) : 100;
+    digiEl.textContent = `${rate}%`;
+  }
+}
+
+function initHistoryFilters() {
+  document.getElementById('historyFilterInput')?.addEventListener('input', renderHistoryPageTable);
+  document.getElementById('historyPaymentFilterSelect')?.addEventListener('change', renderHistoryPageTable);
+  document.getElementById('historyCategoryFilterSelect')?.addEventListener('change', renderHistoryPageTable);
+}
+
+function viewHistoryReceipt(sessionId) {
+  const session = (state.sessionHistory || []).find(s => s.session_id === sessionId);
+  if (!session) return;
+
+  const modal = document.getElementById('historyReceiptModal');
+  if (!modal) return;
+
+  document.getElementById('histRcptSessionId').textContent = session.session_id;
+  document.getElementById('histRcptPlate').textContent = session.vehicle_plate;
+  document.getElementById('histRcptVehicle').textContent = session.vehicle_type || 'Car (4W)';
+  document.getElementById('histRcptSlot').textContent = session.slot_id;
+  document.getElementById('histRcptEntryTime').textContent = formatTimeOnly(session.entry_time);
+  document.getElementById('histRcptExitTime').textContent = formatTimeOnly(session.exit_time);
+  document.getElementById('histRcptDuration').textContent = formatHistoryDuration(session.duration_seconds);
+  document.getElementById('histRcptAmount').textContent = `₹${Number(session.fee || 0).toFixed(2)}`;
+  document.getElementById('histRcptMethod').textContent = session.payment_method || 'UPI';
+
+  modal.classList.add('open');
+  initIcons();
+}
+
+function closeHistoryReceiptModal() {
+  document.getElementById('historyReceiptModal')?.classList.remove('open');
 }
 
 // --- Entry Workflow ---
@@ -1894,7 +2114,7 @@ async function submitExitPayment() {
       const exitedSlot  = data.slot_freed || '';
       if (exitedPlate) notifyVehicleExit(exitedPlate, exitedSlot);
       state.exitWizard.selectedSessionId = null;
-      await Promise.all([loadSlots(), loadActiveSessions(), loadReports()]);
+      await Promise.all([loadSlots(), loadActiveSessions(), loadReports(), loadSessionHistory()]);
       navigateTo('dashboard');
     } else {
       showToast('Exit Blocked', data.error || 'Failed to complete vehicle exit', 'warning');
