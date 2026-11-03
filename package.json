@@ -24,6 +24,7 @@
     "@google-cloud/pubsub": "^6.3.2",
     "@google-cloud/storage": "^8.4.0",
     "pg": "^8.23.1",
+    "puppeteer-core": "^25.16.0",
     "tesseract.js": "^7.0.0"
   }
 }

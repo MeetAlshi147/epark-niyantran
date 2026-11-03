@@ -124,10 +124,15 @@ function initRouter() {
   // Initial route
   const hash = window.location.hash.replace('#', '') || 'dashboard';
   navigateTo(hash);
+  handleRoute();
 }
 
 function navigateTo(route) {
-  window.location.hash = route;
+  if (window.location.hash === '#' + route) {
+    handleRoute();
+  } else {
+    window.location.hash = route;
+  }
 }
 
 function handleRoute() {
