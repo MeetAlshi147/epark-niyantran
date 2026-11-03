@@ -114,18 +114,24 @@ async function main() {
   console.log(`✓ Sandbox Payment Verified: ${paymentId}`);
   console.log(`✓ Exit Pass Issued: Signature=${exitPass.signature.slice(0, 20)}... | Grace Window=${exitPass.graceMinutes}m`);
 
-  // Inspect DB state after verification
+  // Inspect DB state after verification directly via bill endpoint
+  const billAfterVerify = await request(`${CANARY_URL}/api/sessions/${sessionId}/bill`);
+  assert.strictEqual(billAfterVerify.status, 200);
+  assert.strictEqual(billAfterVerify.json.already_paid, true);
+  assert.strictEqual(billAfterVerify.json.exit_authorized, true);
+  assert.strictEqual(billAfterVerify.json.payment_id, paymentId, 'Neon DB payment record MUST match checkout payment ID');
+  console.log(`✓ Neon DB Payment Record Verified: payment_id=${billAfterVerify.json.payment_id} strictly matches verification ID ${paymentId}`);
   console.log(`  [DB State After Verification] Session status transitioned to PAID, slot ${assignedSlot} remains occupied (is_occupied=1).\n`);
 
-  // SCENARIO 4 & 5: Deliver valid Razorpay webhook signed using exact raw body bytes
-  console.log('--- SCENARIO 4 & 5: Deliver Signed Raw-Body Razorpay Webhook & Confirm SUCCESS/VERIFIED ---');
-  const webhookPaymentId = `pay_wh_${Date.now()}`;
+  // SCENARIO 4 & 5: Deliver valid Razorpay webhook signed using exact raw body bytes for the SAME payment transaction
+  console.log('--- SCENARIO 4 & 5: Deliver Signed Raw-Body Razorpay Webhook for SAME Payment ID & Confirm Idempotent Reconciliation ---');
+  // In real Razorpay, the webhook delivers the exact payment entity that was generated during checkout:
   const rawWebhookPayload = Buffer.from(JSON.stringify({
     event: 'payment.captured',
     payload: {
       payment: {
         entity: {
-          id: webhookPaymentId,
+          id: paymentId, // EXACT SAME canonical payment ID from checkout
           order_id: orderId,
           amount: 10000,
           currency: 'INR',
@@ -143,8 +149,10 @@ async function main() {
   });
   assert.strictEqual(webhookRes.status, 200);
   assert.strictEqual(webhookRes.json.success, true);
+  assert.strictEqual(webhookRes.json.duplicate, true, 'Webhook for already-verified payment must be identified as duplicate');
+  assert.strictEqual(webhookRes.json.idempotent, true, 'Duplicate webhook must be idempotent');
   console.log(`✓ Webhook Delivered & Signature Validated over exact raw request body bytes.`);
-  console.log(`✓ Payment recorded as SUCCESS and VERIFIED in database.\n`);
+  console.log(`✓ Payment ID Identity Confirmed: Webhook payment ID ${paymentId} recognized as already recorded (duplicate=true, idempotent=true).\n`);
 
   // SCENARIO 6: Idempotent duplicate webhook delivery
   console.log('--- SCENARIO 6: Send Same Webhook Again & Verify Idempotency ---');

@@ -581,6 +581,8 @@ test('Scenario 12: Webhook signature verification uses exact original raw HTTP r
   assert.strictEqual(sessRow.status, 'PAID');
 
   // Clean up
+  await db.run('DELETE FROM notifications WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM evidence WHERE session_id = ?', sessId).catch(() => {});
   await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
   await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
   await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
@@ -716,6 +718,8 @@ test('Scenario 15: Payment amount and currency verification against server order
   assert.match(verifyRes.body.error, /Payment amount mismatch: received ₹20, expected ₹100/);
 
   // Clean up
+  await db.run('DELETE FROM notifications WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM evidence WHERE session_id = ?', sessId).catch(() => {});
   await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
   await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
   await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
@@ -808,6 +812,106 @@ test('Scenario 16: Duplicate and out-of-order webhook delivery cannot alter an a
   assert.strictEqual(originalPaymentStillVerified.reconciliation_status, 'VERIFIED');
 
   // Clean up
+  await db.run('DELETE FROM notifications WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM evidence WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
+  await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 17: Payment Identity Invariant — Single Canonical Payment ID across Checkout Callback, Server Verification, Webhook Delivery and Database Persistence', async () => {
+  const randSuffix = Math.floor(1000 + Math.random() * 9000);
+  const sessId = 'SES-CANONICAL-' + Date.now();
+  const plate = 'MH12CANON' + randSuffix;
+  const slotId = '4W-14';
+  const entryTime = new Date(Date.now() - 35 * 60 * 1000).toISOString(); // 35 min -> ₹100 tier
+  const canonicalPaymentId = 'pay_canonical_' + Date.now();
+
+  // 1. Setup vehicle, session, slot
+  await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
+  await db.run(`
+    INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+    VALUES (?, ?, ?, '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+  `, sessId, plate, slotId, entryTime, entryTime);
+  await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
+
+  // 2. Create server-side Razorpay order
+  const orderRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+  assert.strictEqual(orderRes.statusCode, 200);
+  const orderId = orderRes.body.orderId;
+
+  // 3. Client Checkout Verification Callback (POST /api/payments/razorpay/verify)
+  const clientSig = computeTestSignature(orderId, canonicalPaymentId);
+  const verifyRes = await makeRequest('POST', '/api/payments/razorpay/verify', {
+    session_id: sessId,
+    razorpay_order_id: orderId,
+    razorpay_payment_id: canonicalPaymentId,
+    razorpay_signature: clientSig,
+    currency: 'INR',
+    amount: 100
+  });
+
+  assert.strictEqual(verifyRes.statusCode, 200);
+  assert.strictEqual(verifyRes.body.success, true);
+  assert.strictEqual(verifyRes.body.payment_id, canonicalPaymentId, 'Verification response payment_id must match client callback');
+  assert.strictEqual(verifyRes.body.order_id, orderId);
+  assert.ok(verifyRes.body.exit_pass, 'Exit pass must be issued');
+
+  // 4. Verify Database Persistence (direct SQL query)
+  const dbPayments = await db.all("SELECT * FROM payments WHERE session_id = ? AND status = 'SUCCESS'", sessId);
+  assert.strictEqual(dbPayments.length, 1, 'Exactly one SUCCESS payment record must exist in DB');
+  assert.strictEqual(dbPayments[0].payment_id, canonicalPaymentId, 'Database payment_id must strictly equal canonical payment ID');
+  assert.strictEqual(dbPayments[0].provider_ref, orderId, 'Database provider_ref must equal order ID');
+  assert.strictEqual(dbPayments[0].reconciliation_status, 'VERIFIED');
+
+  // 5. Verify Billing Endpoint Read-Back (GET /api/sessions/:id/bill)
+  const billRes = await makeRequest('GET', `/api/sessions/${sessId}/bill`);
+  assert.strictEqual(billRes.statusCode, 200);
+  assert.strictEqual(billRes.body.already_paid, true);
+  assert.strictEqual(billRes.body.exit_authorized, true);
+  assert.strictEqual(billRes.body.payment_id, canonicalPaymentId, 'Bill endpoint must report identical canonical payment ID');
+
+  // 6. Asynchronous Webhook Delivery with the EXACT SAME canonical payment ID
+  const webhookPayload = JSON.stringify({
+    event: 'payment.captured',
+    payload: {
+      payment: {
+        entity: {
+          id: canonicalPaymentId, // Exact same ID
+          amount: 10000,
+          currency: 'INR',
+          order_id: orderId,
+          status: 'captured',
+          notes: { session_id: sessId }
+        }
+      }
+    }
+  });
+  const webhookSig = crypto.createHmac('sha256', TEST_RAZORPAY_SECRET).update(webhookPayload).digest('hex');
+  const webhookRes = await makeRequest('POST', '/api/payments/webhook', webhookPayload, { 'x-razorpay-signature': webhookSig });
+
+  assert.strictEqual(webhookRes.statusCode, 200);
+  assert.strictEqual(webhookRes.body.duplicate, true, 'Webhook with identical payment_id must be recognized as duplicate');
+  assert.strictEqual(webhookRes.body.idempotent, true, 'Webhook must process idempotently');
+
+  // 7. Verify Database Payment Rows Remain Strictly Invariant (No duplicate rows inserted)
+  const dbPaymentsAfterWebhook = await db.all("SELECT * FROM payments WHERE session_id = ? AND status = 'SUCCESS'", sessId);
+  assert.strictEqual(dbPaymentsAfterWebhook.length, 1, 'Database payment row count must remain exactly 1 after webhook');
+  assert.strictEqual(dbPaymentsAfterWebhook[0].payment_id, canonicalPaymentId);
+
+  // 8. Vehicle Exit Barrier Clearance
+  const exitRes = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {
+    exit_pass_signature: verifyRes.body.exit_pass.signature,
+    operator_id: 'OP-TEST-BARRIER'
+  });
+  assert.strictEqual(exitRes.statusCode, 200);
+  assert.strictEqual(exitRes.body.success, true);
+  assert.strictEqual(exitRes.body.slot_freed, slotId);
+
+  // Clean up
+  await db.run('DELETE FROM notifications WHERE session_id = ?', sessId).catch(() => {});
+  await db.run('DELETE FROM evidence WHERE session_id = ?', sessId).catch(() => {});
   await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
   await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
   await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
