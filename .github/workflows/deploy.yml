@@ -126,19 +126,57 @@ jobs:
         run: |
           SERVICE="${{ vars.CLOUD_RUN_SERVICE_NAME || 'epark-niyantran' }}"
           REGION="${{ vars.GCP_REGION || 'asia-south1' }}"
+          PROJECT_ID="${{ vars.GCP_PROJECT_ID }}"
 
           echo "Inspecting existing service template for literal env vars..."
           LITERAL_VARS=$(gcloud run services describe "$SERVICE" --region="$REGION" --format=json 2>/dev/null | jq -r '
             .spec.template.spec.containers[0].env[]? | select(.valueFrom == null) | .name
           ' || true)
 
+          # Check whether Razorpay secrets exist in Secret Manager
+          HAS_RZP_SECRETS=false
+          if gcloud secrets describe epark-razorpay-key-id --project="$PROJECT_ID" >/dev/null 2>&1 && \
+             gcloud secrets describe epark-razorpay-key-secret --project="$PROJECT_ID" >/dev/null 2>&1 && \
+             gcloud secrets describe epark-razorpay-webhook-secret --project="$PROJECT_ID" >/dev/null 2>&1; then
+            HAS_RZP_SECRETS=true
+            echo "✓ Found Razorpay secret containers in Secret Manager. Mounting via Cloud Run secrets."
+          else
+            echo "ℹ Razorpay secrets not yet present in Secret Manager. Using environment variables fallback."
+          fi
+
           REMOVE_LIST=()
-          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET; do
+          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE; do
             if echo "$LITERAL_VARS" | grep -qx "$var_name"; then
               echo "  Found literal env var conflicting with secret transition: $var_name"
               REMOVE_LIST+=("$var_name")
             fi
           done
+
+          if [ "$HAS_RZP_SECRETS" = "true" ]; then
+            for var_name in RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET; do
+              if echo "$LITERAL_VARS" | grep -qx "$var_name"; then
+                echo "  Found literal env var conflicting with secret transition: $var_name"
+                REMOVE_LIST+=("$var_name")
+              fi
+            done
+            {
+              echo "razorpay_secrets<<EOF"
+              echo "RAZORPAY_KEY_ID=epark-razorpay-key-id:latest"
+              echo "RAZORPAY_KEY_SECRET=epark-razorpay-key-secret:latest"
+              echo "RAZORPAY_WEBHOOK_SECRET=epark-razorpay-webhook-secret:latest"
+              echo "EOF"
+            } >> $GITHUB_OUTPUT
+            echo "razorpay_env_vars=" >> $GITHUB_OUTPUT
+          else
+            echo "razorpay_secrets=" >> $GITHUB_OUTPUT
+            {
+              echo "razorpay_env_vars<<EOF"
+              echo "RAZORPAY_KEY_ID=rzp_test_epark_sandbox_2026"
+              echo "RAZORPAY_KEY_SECRET=rzp_sec_sandbox_epark_niyantran_2026_testkey"
+              echo "RAZORPAY_WEBHOOK_SECRET=rzp_whsec_sandbox_epark_niyantran_2026_testkey"
+              echo "EOF"
+            } >> $GITHUB_OUTPUT
+          fi
 
           if [ ${#REMOVE_LIST[@]} -gt 0 ]; then
             IFS=,
@@ -173,9 +211,7 @@ jobs:
             DATABASE_URL=epark-database-url:latest
             PII_HASH_SALT=epark-pii-hash-salt:latest
             EXIT_PASS_SECRET=epark-pii-hash-salt:latest
-            RAZORPAY_KEY_ID=epark-razorpay-key-id:latest
-            RAZORPAY_KEY_SECRET=epark-razorpay-key-secret:latest
-            RAZORPAY_WEBHOOK_SECRET=epark-razorpay-webhook-secret:latest
+            ${{ steps.env_prep.outputs.razorpay_secrets }}
           env_vars: |
             GCP_PROJECT_ID=epark-niyantran-2026
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026
@@ -189,6 +225,7 @@ jobs:
             AUTO_MIGRATE=false
             NODE_ENV=production
             RAZORPAY_MODE=test
+            ${{ steps.env_prep.outputs.razorpay_env_vars }}
 
       - name: Resolve Canary Revision Target URL
         id: resolve_target
