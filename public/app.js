@@ -13,9 +13,9 @@ const state = {
   token: localStorage.getItem('epark_operator_token') || null,
   currentOperator: localStorage.getItem('epark_operator_id') || 'OP-ATTENDANT-01',
   currentUser: {
-    name: 'Meet Alshi',
-    email: 'meetalshi19@gmail.com',
-    role: 'Terminal Attendant',
+    name: localStorage.getItem('epark_operator_name') || 'Attendant',
+    email: localStorage.getItem('epark_operator_email') || 'attendant@eparkniyantran.in',
+    role: localStorage.getItem('epark_operator_role') || 'Terminal Attendant',
     gate: 'Gate 1 (Inbound)'
   },
   slots: [],
@@ -63,6 +63,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initExceptionsActions();
   initSettingsActions();
   initProfileDropdown();
+  updateUserDisplay();
   initHistoryFilters();
 
   // Load initial backend telemetry
@@ -490,7 +491,8 @@ function updateDashboardGreeting() {
   if (hour < 12) timeStr = 'Good morning';
   else if (hour >= 17) timeStr = 'Good evening';
 
-  el.textContent = `${timeStr}, ${state.currentUser.name.split(' ')[0]} 👋`;
+  const displayName = state.currentUser?.name || 'Attendant';
+  el.textContent = `${timeStr}, ${displayName} 👋`;
 }
 
 // --- Live Parking Grid Rendering ---
@@ -2239,6 +2241,90 @@ function closeProfileModal() {
   document.getElementById('profileModal')?.classList.remove('open');
 }
 
+function formatUserDisplayName(username, storedName) {
+  if (storedName && storedName.trim()) return storedName.trim();
+  if (!username) return 'Attendant';
+  
+  if (username.includes('@')) {
+    const localPart = username.split('@')[0];
+    return localPart.split(/[._-]/).map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+  }
+  
+  let clean = username.replace(/^OP-?/i, '').replace(/[-_]/g, ' ').trim();
+  clean = clean.replace(/0*([1-9][0-9]*)$/, '$1');
+  return clean.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+}
+
+function getUserInitials(name) {
+  if (!name) return 'AT';
+  const parts = name.trim().split(/\s+/);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return name.slice(0, 2).toUpperCase();
+}
+
+function updateUserDisplay() {
+  const operatorId = state.currentOperator || localStorage.getItem('epark_operator_id') || 'OP-ATTENDANT-01';
+  const storedName = localStorage.getItem('epark_operator_name');
+  const storedEmail = localStorage.getItem('epark_operator_email');
+  const roleName = localStorage.getItem('epark_operator_role') || (operatorId.toLowerCase().includes('admin') ? 'Administrator' : 'Terminal Attendant');
+
+  const displayName = formatUserDisplayName(operatorId, storedName);
+  const displayEmail = storedEmail || (operatorId.includes('@') ? operatorId : `${operatorId.toLowerCase()}@eparkniyantran.in`);
+  const initials = getUserInitials(displayName);
+
+  state.currentUser = {
+    name: displayName,
+    email: displayEmail,
+    role: roleName,
+    operatorId: operatorId,
+    gate: 'Gate 1 (Inbound)'
+  };
+  state.currentOperator = operatorId;
+
+  // 1. Top Bar Header
+  const topInitials = document.getElementById('topNavAvatarInitials');
+  const topName = document.getElementById('topNavUserName');
+  const topRole = document.getElementById('topNavUserRole');
+  if (topInitials) topInitials.textContent = initials;
+  if (topName) topName.textContent = displayName;
+  if (topRole) topRole.textContent = roleName;
+
+  // 2. Profile Dropdown
+  const dropName = document.getElementById('profileDropdownName');
+  const dropSub = document.getElementById('profileDropdownSub');
+  const dropRoleBadge = document.getElementById('profileDropdownRoleBadge');
+  if (dropName) dropName.textContent = displayName;
+  if (dropSub) dropSub.textContent = displayEmail;
+  if (dropRoleBadge) dropRoleBadge.textContent = `${roleName} Role`;
+
+  // 3. Sidebar Footer
+  const sideInitials = document.getElementById('sidebarAvatarInitials');
+  const sideName = document.getElementById('sidebarUserName');
+  if (sideInitials) sideInitials.textContent = initials;
+  if (sideName) sideName.textContent = displayName;
+
+  // 4. Profile Modal
+  const modalInitials = document.getElementById('profileModalAvatarInitials');
+  const modalName = document.getElementById('profileModalName');
+  const modalEmail = document.getElementById('profileModalEmail');
+  const modalOpId = document.getElementById('profileModalOperatorId');
+  const modalRole = document.getElementById('profileModalRoleText');
+  if (modalInitials) modalInitials.textContent = initials;
+  if (modalName) modalName.textContent = displayName;
+  if (modalEmail) modalEmail.textContent = displayEmail;
+  if (modalOpId) modalOpId.textContent = operatorId;
+  if (modalRole) modalRole.textContent = roleName;
+
+  // 5. Settings input
+  const settingsOpId = document.getElementById('settingsOperatorId');
+  if (settingsOpId) settingsOpId.value = operatorId;
+
+  // 6. Update Dashboard greeting
+  updateDashboardGreeting();
+}
+
 async function handleLoginSubmit() {
   const user = document.getElementById('loginUsername')?.value.trim();
   const pass = document.getElementById('loginPassword')?.value.trim();
@@ -2261,7 +2347,21 @@ async function handleLoginSubmit() {
       state.currentOperator = data.operator_id;
       localStorage.setItem('epark_operator_token', data.token);
       localStorage.setItem('epark_operator_id', data.operator_id);
-      showToast('Authenticated', `Signed in as ${data.operator_id} (${data.role})`, 'success');
+
+      const roleName = data.role === 'admin' ? 'Administrator' : 'Terminal Attendant';
+      localStorage.setItem('epark_operator_role', roleName);
+
+      // Save user-provided display name if username contains name format
+      if (user.includes(' ') || user.includes('@')) {
+        localStorage.setItem('epark_operator_name', formatUserDisplayName(user));
+      } else {
+        localStorage.removeItem('epark_operator_name');
+      }
+      localStorage.removeItem('epark_operator_email');
+
+      updateUserDisplay();
+
+      showToast('Authenticated', `Signed in as ${state.currentUser.name} (${roleName})`, 'success');
       navigateTo('dashboard');
     } else {
       showToast('Login Failed', data.error || 'Invalid attendant credentials', 'error');
@@ -2274,9 +2374,17 @@ async function handleLoginSubmit() {
 function handleRegisterSubmit() {
   const name = document.getElementById('regFullName')?.value.trim();
   const email = document.getElementById('regEmail')?.value.trim();
-  state.currentUser.name = name || 'Meet Alshi';
-  state.currentUser.email = email || 'meetalshi19@gmail.com';
-  showToast('Account Created', 'Attendant registered successfully', 'success');
+  const username = document.getElementById('regUsername')?.value.trim();
+  const opId = username || (name ? `OP-${name.toUpperCase().replace(/\s+/g, '-')}` : `OP-${Date.now().toString().slice(-4)}`);
+
+  state.currentOperator = opId;
+  localStorage.setItem('epark_operator_id', opId);
+  if (name) localStorage.setItem('epark_operator_name', name);
+  if (email) localStorage.setItem('epark_operator_email', email);
+  localStorage.setItem('epark_operator_role', 'Terminal Attendant');
+
+  updateUserDisplay();
+  showToast('Account Created', `Attendant ${name || opId} registered successfully`, 'success');
   navigateTo('dashboard');
 }
 
@@ -2285,6 +2393,10 @@ function handleLogout() {
   state.currentOperator = null;
   localStorage.removeItem('epark_operator_token');
   localStorage.removeItem('epark_operator_id');
+  localStorage.removeItem('epark_operator_name');
+  localStorage.removeItem('epark_operator_email');
+  localStorage.removeItem('epark_operator_role');
+  updateUserDisplay();
   showToast('Logged Out', 'Session terminated safely', 'info');
   navigateTo('login');
 }
