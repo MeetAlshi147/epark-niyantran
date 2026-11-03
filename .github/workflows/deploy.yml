@@ -135,14 +135,23 @@ jobs:
 
           # Preflight Check: Verify all required Secret Manager secrets exist, have ENABLED versions, and have runtime IAM access
           RUNTIME_SA="epark-run-app@epark-niyantran-2026.iam.gserviceaccount.com"
+          DEPLOYER_SA="github-deployer@epark-niyantran-2026.iam.gserviceaccount.com"
           REQUIRED_SECRETS=("razorpay-test-key-id" "razorpay-test-key-secret" "razorpay-test-webhook-secret" "epark-database-url" "epark-pii-hash-salt")
           PREFLIGHT_FAILED=0
 
           for sec_name in "${REQUIRED_SECRETS[@]}"; do
             echo "Auditing Secret Manager secret: $sec_name..."
             # 1. Existence check
-            if ! gcloud secrets describe "$sec_name" --project="$PROJECT_ID" >/dev/null 2>&1; then
-              echo "::error::Preflight Failed: Secret container $sec_name is missing or inaccessible in project $PROJECT_ID."
+            if ! DESC_OUT=$(gcloud secrets describe "$sec_name" --project="$PROJECT_ID" 2>&1); then
+              echo "::error::Preflight Failed: Secret container $sec_name is missing or inaccessible in project $PROJECT_ID. Details: $DESC_OUT"
+              echo "-----------------------------------------------------------------"
+              echo "REMEDIATION REQUIRED: Missing IAM Access on $sec_name"
+              echo "Deployer identity $DEPLOYER_SA requires roles/secretmanager.viewer to verify secret preflight."
+              echo "Runtime identity $RUNTIME_SA requires roles/secretmanager.secretAccessor for Cloud Run mounting."
+              echo "Run in Cloud Shell as GCP Administrator:"
+              echo "  gcloud secrets add-iam-policy-binding $sec_name --project=$PROJECT_ID --member=\"serviceAccount:$DEPLOYER_SA\" --role=\"roles/secretmanager.viewer\""
+              echo "  gcloud secrets add-iam-policy-binding $sec_name --project=$PROJECT_ID --member=\"serviceAccount:$RUNTIME_SA\" --role=\"roles/secretmanager.secretAccessor\""
+              echo "-----------------------------------------------------------------"
               PREFLIGHT_FAILED=1
               continue
             fi

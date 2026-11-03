@@ -231,6 +231,29 @@ gcloud secrets add-iam-policy-binding epark-pii-hash-salt \
   --role="roles/secretmanager.secretAccessor" >/dev/null
 echo "    ✓ Bound roles/secretmanager.secretAccessor on epark-pii-hash-salt to ${SA_EMAIL}."
 
+# 6d. Configure Razorpay Test Mode Secrets & Bindings
+DEPLOYER_SA="github-deployer@${TARGET_PROJECT_ID}.iam.gserviceaccount.com"
+RAZORPAY_TEST_SECRETS=("razorpay-test-key-id" "razorpay-test-key-secret" "razorpay-test-webhook-secret")
+
+echo "--> [6d] Ensuring Razorpay Test Mode Secret IAM Bindings..."
+for sec_name in "${RAZORPAY_TEST_SECRETS[@]}"; do
+  ensure_secret_container "$sec_name"
+  
+  # Bind runtime service account for Cloud Run container secret mounting
+  gcloud secrets add-iam-policy-binding "$sec_name" \
+    --project="$TARGET_PROJECT_ID" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="roles/secretmanager.secretAccessor" >/dev/null
+  echo "    ✓ Bound roles/secretmanager.secretAccessor on $sec_name to ${SA_EMAIL}."
+
+  # Bind deployer service account for CI/CD preflight inspection and verification
+  gcloud secrets add-iam-policy-binding "$sec_name" \
+    --project="$TARGET_PROJECT_ID" \
+    --member="serviceAccount:${DEPLOYER_SA}" \
+    --role="roles/secretmanager.viewer" >/dev/null
+  echo "    ✓ Bound roles/secretmanager.viewer on $sec_name to ${DEPLOYER_SA}."
+done
+
 # ==============================================================================
 # Step 7: Strict Verification & Assertions (Zero Secret Value Retrieval)
 # ==============================================================================
@@ -301,6 +324,21 @@ assert_check \
 assert_check \
   "Cloud Run service 'send-parking-entry-email' is active and untouched" \
   "gcloud run services describe send-parking-entry-email --region='$REGION' --project='$TARGET_PROJECT_ID' >/dev/null 2>&1"
+
+# 11. Razorpay Test Mode Secrets exist and have enabled versions
+for rzp_sec in "${RAZORPAY_TEST_SECRETS[@]}"; do
+  assert_check \
+    "Secret '$rzp_sec' exists and has active ENABLED version" \
+    "[ -n \"\$(gcloud secrets versions list $rzp_sec --project='$TARGET_PROJECT_ID' --filter='state:ENABLED' --format='value(name)' --limit=1 2>/dev/null)\" ]"
+
+  assert_check \
+    "epark-run-app holds roles/secretmanager.secretAccessor on '$rzp_sec'" \
+    "gcloud secrets get-iam-policy $rzp_sec --project='$TARGET_PROJECT_ID' --format=json | jq -e '.bindings[] | select(.role==\"roles/secretmanager.secretAccessor\") | .members[]' | grep -q 'serviceAccount:$SA_EMAIL'"
+
+  assert_check \
+    "github-deployer holds roles/secretmanager.viewer on '$rzp_sec'" \
+    "gcloud secrets get-iam-policy $rzp_sec --project='$TARGET_PROJECT_ID' --format=json | jq -e '.bindings[] | select(.role==\"roles/secretmanager.viewer\") | .members[]' | grep -q 'serviceAccount:$DEPLOYER_SA'"
+done
 
 if [ "$FAILED_CHECKS" -gt 0 ]; then
   echo "" >&2
