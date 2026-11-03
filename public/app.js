@@ -1514,56 +1514,97 @@ async function submitExitPayment() {
       });
       const orderData = await orderRes.json();
 
-      if (orderData.success && window.Razorpay && orderData.keyId) {
-        const options = {
-          key: orderData.keyId,
-          amount: orderData.amountInPaise,
-          currency: 'INR',
-          name: 'eParkNiyantran',
-          description: `Parking Fee for ${billData.invoice.vehiclePlate}`,
-          order_id: orderData.orderId,
-          handler: async function (response) {
-            showToast('Verifying', 'Verifying Razorpay payment...', 'info');
-            if (confirmBtn) {
-              confirmBtn.disabled = true;
-              confirmBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Verifying Payment...</span>';
-              initIcons();
-            }
-            try {
-              const verifyRes = await fetch('/api/payments/razorpay/verify', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  session_id: sessionId,
-                  razorpay_order_id: response.razorpay_order_id,
-                  razorpay_payment_id: response.razorpay_payment_id,
-                  razorpay_signature: response.razorpay_signature
-                })
-              });
-              const verifyData = await verifyRes.json();
-              if (verifyData.success) {
-                showToast('Payment Verified', 'Payment confirmed! 15-minute exit authorization pass issued.', 'success');
-                window.dispatchEvent(new CustomEvent('epark:payment-verified', {
-                  detail: {
-                    sessionId,
-                    paymentId: response.razorpay_payment_id,
-                    orderId: response.razorpay_order_id,
-                    signature: response.razorpay_signature,
-                    exitPass: verifyData.exit_pass
-                  }
-                }));
-                await handleExitSessionSelect(sessionId);
-              } else {
-                showToast('Payment Error', verifyData.error || 'Verification failed', 'error');
-                if (confirmBtn) {
-                  confirmBtn.disabled = false;
-                  confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
-                  confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
-                  initIcons();
+      if (!orderRes.ok || !orderData.success || !orderData.orderId) {
+        const errorMsg = orderData.error || `Payment order creation failed (HTTP ${orderRes.status})`;
+        const errorCode = orderData.errorCode || `HTTP_${orderRes.status}`;
+        const corrId = orderData.correlationId || `req_${Date.now()}`;
+
+        showPaymentDiagnosticModal({
+          title: 'Payment Gateway Initialization Error',
+          endpoint: 'POST /api/payments/razorpay/order',
+          status: `${orderRes.status} (${errorCode})`,
+          correlationId: corrId,
+          message: errorMsg,
+          action: 'The server rejected order creation on Razorpay gateway. Check test credentials or settle via Cash.'
+        });
+        showToast('Order Initialization Failed', errorMsg, 'error');
+
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+          confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
+          initIcons();
+        }
+        return;
+      }
+
+      if (!window.Razorpay) {
+        showPaymentDiagnosticModal({
+          title: 'Razorpay Checkout SDK Unavailable',
+          endpoint: 'https://checkout.razorpay.com/v1/checkout.js',
+          status: 'SDK_UNAVAILABLE',
+          correlationId: orderData.orderId,
+          message: 'Razorpay Checkout JavaScript library failed to load or is blocked by browser network/ad-blocker policy.',
+          action: 'Disable browser content blockers, refresh, or use Attendant Cash settlement.'
+        });
+        showToast('Gateway Notice', 'Razorpay Checkout SDK is unavailable. Please retry or settle via Cash.', 'warning');
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+          confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
+          initIcons();
+        }
+        return;
+      }
+
+      const options = {
+        key: orderData.keyId,
+        amount: orderData.amountInPaise,
+        currency: orderData.currency || 'INR',
+        name: 'eParkNiyantran',
+        description: `Parking Fee for ${billData.invoice.vehiclePlate}`,
+        order_id: orderData.orderId,
+        handler: async function (response) {
+          showToast('Verifying', 'Verifying Razorpay payment...', 'info');
+          if (confirmBtn) {
+            confirmBtn.disabled = true;
+            confirmBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Verifying Payment...</span>';
+            initIcons();
+          }
+          try {
+            const verifyRes = await fetch('/api/payments/razorpay/verify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                session_id: sessionId,
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature
+              })
+            });
+            const verifyData = await verifyRes.json();
+            if (verifyData.success) {
+              showToast('Payment Verified', 'Payment confirmed! 15-minute exit authorization pass issued.', 'success');
+              window.dispatchEvent(new CustomEvent('epark:payment-verified', {
+                detail: {
+                  sessionId,
+                  paymentId: response.razorpay_payment_id,
+                  orderId: response.razorpay_order_id,
+                  signature: response.razorpay_signature,
+                  exitPass: verifyData.exit_pass
                 }
-              }
-            } catch (vErr) {
-              showToast('Verification Network Error', vErr.message, 'error');
+              }));
+              await handleExitSessionSelect(sessionId);
+            } else {
+              showPaymentDiagnosticModal({
+                title: 'Payment Verification Rejected',
+                endpoint: 'POST /api/payments/razorpay/verify',
+                status: `${verifyRes.status} (VERIFICATION_FAILED)`,
+                correlationId: `pay_${response.razorpay_payment_id}`,
+                message: verifyData.error || 'Server rejected payment verification or signature comparison failed.',
+                action: 'Payment was declined by verification engine. You may retry payment.'
+              });
+              showToast('Payment Error', verifyData.error || 'Verification failed', 'error');
               if (confirmBtn) {
                 confirmBtn.disabled = false;
                 confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
@@ -1571,41 +1612,77 @@ async function submitExitPayment() {
                 initIcons();
               }
             }
-          },
-          prefill: {
-            name: 'Citizen Driver',
-            contact: '+919800000000'
-          },
-          theme: { color: '#2563eb' },
-          modal: {
-            ondismiss: function () {
-              if (confirmBtn && !confirmBtn.innerHTML.includes('Payment Verified')) {
-                confirmBtn.disabled = false;
-                confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
-                confirmBtn.innerHTML = `<i data-lucide="credit-card" class="w-4 h-4"></i><span>Pay ₹${billData.invoice.totalAmount.toFixed(2)} & Authorize Exit</span>`;
-                initIcons();
-              }
+          } catch (vErr) {
+            showPaymentDiagnosticModal({
+              title: 'Verification Network Error',
+              endpoint: 'POST /api/payments/razorpay/verify',
+              status: 'NETWORK_ERROR',
+              correlationId: `pay_${response.razorpay_payment_id}`,
+              message: vErr.message,
+              action: 'Network communication failure during verification. Please retry.'
+            });
+            showToast('Verification Network Error', vErr.message, 'error');
+            if (confirmBtn) {
+              confirmBtn.disabled = false;
+              confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+              confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
+              initIcons();
             }
           }
-        };
-        const rzp = new window.Razorpay(options);
-        rzp.on('payment.failed', function (response) {
-          const failDesc = response.error?.description || response.error?.reason || 'Payment declined by bank / gateway';
-          showToast('Payment Failed', failDesc + '. You can retry.', 'error');
-          if (confirmBtn) {
-            confirmBtn.disabled = false;
-            confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
-            confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
-            initIcons();
+        },
+        prefill: {
+          name: 'Citizen Driver',
+          contact: '+919800000000'
+        },
+        theme: { color: '#2563eb' },
+        modal: {
+          ondismiss: function () {
+            if (confirmBtn && !confirmBtn.innerHTML.includes('Payment Verified')) {
+              confirmBtn.disabled = false;
+              confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+              confirmBtn.innerHTML = `<i data-lucide="credit-card" class="w-4 h-4"></i><span>Pay ₹${billData.invoice.totalAmount.toFixed(2)} & Authorize Exit</span>`;
+              initIcons();
+            }
           }
+        }
+      };
+      const rzp = new window.Razorpay(options);
+      rzp.on('payment.failed', function (response) {
+        const err = response.error || {};
+        const failDesc = err.description || err.reason || 'Payment declined by bank / gateway';
+        const errCode = err.code || 'PAYMENT_FAILED';
+        const step = err.step ? ` during ${err.step}` : '';
+        const source = err.source ? ` (${err.source})` : '';
+        const paymentId = err.metadata?.payment_id ? ` [Payment ID: ${err.metadata.payment_id}]` : '';
+
+        showPaymentDiagnosticModal({
+          title: 'Razorpay Checkout Declined',
+          endpoint: 'Razorpay Checkout SDK (payment.failed)',
+          status: errCode,
+          correlationId: err.metadata?.order_id || orderData.orderId,
+          message: `${failDesc}${step}${source}${paymentId}`,
+          action: 'Please retry using official Razorpay sandbox test credentials (OTP 123456) or settle via Cash.'
         });
-        rzp.open();
-        return;
-      } else {
-        showToast('Payment Gateway Notice', 'Razorpay Checkout SDK is loading or unavailable. Please use Attendant Cash settlement or try again.', 'warning');
-        return;
-      }
+        showToast('Payment Declined', `${failDesc} [${errCode}]`, 'error');
+
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.className = 'btn-primary w-full py-3 text-sm font-bold shadow-lg';
+          confirmBtn.innerHTML = `<i data-lucide="refresh-cw" class="w-4 h-4"></i><span>Retry Payment (₹${billData.invoice.totalAmount.toFixed(2)})</span>`;
+          initIcons();
+        }
+      });
+      rzp.open();
+      return;
     } catch (err) {
+      showPaymentDiagnosticModal({
+        title: 'Payment Gateway Error',
+        endpoint: '/api/payments/razorpay/order',
+        status: 'CLIENT_EXCEPTION',
+        correlationId: `err_${Date.now()}`,
+        message: err.message,
+        action: 'An unexpected exception occurred when communicating with the payment gateway.'
+      });
       showToast('Payment Error', err.message, 'error');
       return;
     } finally {
@@ -1815,6 +1892,34 @@ function handleLogout() {
   localStorage.removeItem('epark_operator_id');
   showToast('Logged Out', 'Session terminated safely', 'info');
   navigateTo('login');
+}
+
+// --- Payment Diagnostics System ---
+function showPaymentDiagnosticModal({ title, endpoint, status, correlationId, message, action }) {
+  const modal = document.getElementById('paymentDiagnosticModal');
+  if (!modal) return;
+
+  const titleEl = document.getElementById('diagModalTitle');
+  const endpointEl = document.getElementById('diagModalEndpoint');
+  const statusEl = document.getElementById('diagModalStatus');
+  const corrEl = document.getElementById('diagModalCorrId');
+  const msgEl = document.getElementById('diagModalMessage');
+  const actEl = document.getElementById('diagModalAction');
+
+  if (titleEl) titleEl.textContent = title || 'Payment Gateway Diagnostics';
+  if (endpointEl) endpointEl.textContent = endpoint || 'Razorpay Gateway';
+  if (statusEl) statusEl.textContent = status || '-';
+  if (corrEl) corrEl.textContent = correlationId || `req_${Date.now()}`;
+  if (msgEl) msgEl.textContent = message || 'Gateway returned an unhandled error state.';
+  if (actEl) actEl.textContent = action || 'Please retry payment or use Attendant Cash settlement.';
+
+  modal.classList.add('show');
+  initIcons();
+}
+
+function closePaymentDiagnosticModal() {
+  const modal = document.getElementById('paymentDiagnosticModal');
+  if (modal) modal.classList.remove('show');
 }
 
 // --- Toast Notification System ---

@@ -1305,6 +1305,63 @@ test('Scenario 24: Fail-closed attendant authentication in production mode when 
   }
 });
 
+test('Scenario 25: Razorpay order creation fail-closed semantics, credential whitespace trimming, and non-fallback behavior when real credentials fail', async () => {
+  const { getPaymentCredentials, createRazorpayOrder } = require('../integrations');
+
+  const origKeyId = process.env.RAZORPAY_KEY_ID;
+  const origKeySecret = process.env.RAZORPAY_KEY_SECRET;
+  const origWhSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+
+  try {
+    // 1. Whitespace and trailing newline trimming
+    process.env.RAZORPAY_KEY_ID = '  rzp_test_TvPYjzzqc3Ri37\n';
+    process.env.RAZORPAY_KEY_SECRET = '  test_secret_12345\r\n';
+    process.env.RAZORPAY_WEBHOOK_SECRET = ' wh_secret_999 \n';
+
+    const creds = getPaymentCredentials();
+    assert.strictEqual(creds.keyId, 'rzp_test_TvPYjzzqc3Ri37');
+    assert.strictEqual(creds.keySecret, 'test_secret_12345');
+    assert.strictEqual(creds.webhookSecret, 'wh_secret_999');
+
+    // 2. Fail-closed: real credentials will attempt real Razorpay API and reject fallback when API call fails
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_dummy_invalid_nonexistent';
+    process.env.RAZORPAY_KEY_SECRET = 'dummy_secret_invalid';
+
+    const failedOrder = await createRazorpayOrder('SES-TEST-FAIL-01', 100, 'MH12AB9999');
+    assert.strictEqual(failedOrder.success, false);
+    assert.ok(failedOrder.error);
+    assert.strictEqual(failedOrder.source, 'Razorpay Orders API');
+    // Must NOT have generated a mock order
+    assert.strictEqual(failedOrder.orderId, undefined);
+
+    // 3. API endpoint POST /api/payments/razorpay/order returns structured error when createRazorpayOrder fails
+    const sessId = 'SES-FAIL-' + Date.now();
+    const entryTime = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', 'MH12FL0001', '4W', entryTime);
+    await db.run(`
+      INSERT INTO sessions (session_id, vehicle_plate, slot_id, category, entry_time, status, tariff_version, operator_entry_id, created_at)
+      VALUES (?, 'MH12FL0001', '4W-05', '4W', ?, 'ACTIVE', 'v1.0.0', 'OP_TEST', ?)
+    `, sessId, entryTime, entryTime);
+
+    const apiRes = await makeRequest('POST', '/api/payments/razorpay/order', { session_id: sessId });
+    assert.strictEqual(apiRes.body.success, false);
+    assert.strictEqual(apiRes.body.endpoint, '/api/payments/razorpay/order');
+    assert.ok(apiRes.body.correlationId);
+    assert.ok(apiRes.body.error);
+
+    // Clean up test session
+    await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+    await db.run('DELETE FROM vehicles WHERE plate = ?', 'MH12FL0001');
+  } finally {
+    if (origKeyId) process.env.RAZORPAY_KEY_ID = origKeyId;
+    else delete process.env.RAZORPAY_KEY_ID;
+    if (origKeySecret) process.env.RAZORPAY_KEY_SECRET = origKeySecret;
+    else delete process.env.RAZORPAY_KEY_SECRET;
+    if (origWhSecret) process.env.RAZORPAY_WEBHOOK_SECRET = origWhSecret;
+    else delete process.env.RAZORPAY_WEBHOOK_SECRET;
+  }
+});
+
 test('TEARDOWN: Stop test server', async () => {
   await new Promise(r => server.close(r));
 });

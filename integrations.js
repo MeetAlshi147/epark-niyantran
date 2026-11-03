@@ -35,16 +35,60 @@ const DEFAULT_API_SETTINGS = {
 let cachedApiSettings = JSON.parse(JSON.stringify(DEFAULT_API_SETTINGS));
 
 /**
+ * Authoritative payment credential resolution.
+ * GCP Secret Manager environment variables ALWAYS take precedence over database configurations.
+ * Masked values (••••••••) are strictly discarded and never treated as credentials.
+ * Trailing whitespace or newlines are stripped.
+ */
+function getPaymentCredentials() {
+  const envKeyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const envKeySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  const envWebhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+  const envMode = (process.env.RAZORPAY_MODE || '').trim();
+
+  const dbPayment = cachedApiSettings.payment || {};
+
+  const keyId = envKeyId || (dbPayment.keyId || '').trim();
+
+  let keySecret = envKeySecret;
+  if (!keySecret && dbPayment.keySecret && !dbPayment.keySecret.includes('••')) {
+    keySecret = dbPayment.keySecret.trim();
+  }
+
+  // Webhook secret: dedicated env var takes highest precedence, then dedicated DB webhook secret, then keySecret
+  let webhookSecret = envWebhookSecret;
+  if (!webhookSecret && dbPayment.webhookSecret && !dbPayment.webhookSecret.includes('••') && dbPayment.webhookSecret !== dbPayment.keySecret) {
+    webhookSecret = dbPayment.webhookSecret.trim();
+  }
+  if (!webhookSecret) {
+    webhookSecret = keySecret;
+  }
+
+  const mode = envMode || dbPayment.mode || 'test';
+
+  return { keyId, keySecret, webhookSecret, mode };
+}
+
+/**
  * Load API settings asynchronously from database
  */
 async function loadApiSettingsFromDb() {
   try {
     const row = await db.get("SELECT config_value FROM tariff_configs WHERE config_key = 'api_settings'");
     if (row && row.config_value) {
+      const dbSettings = JSON.parse(row.config_value);
       cachedApiSettings = {
-        vahan: { ...DEFAULT_API_SETTINGS.vahan, ...(JSON.parse(row.config_value).vahan || {}) },
-        sms: { ...DEFAULT_API_SETTINGS.sms, ...(JSON.parse(row.config_value).sms || {}) },
-        payment: { ...DEFAULT_API_SETTINGS.payment, ...(JSON.parse(row.config_value).payment || {}) }
+        vahan: { ...DEFAULT_API_SETTINGS.vahan, ...(dbSettings.vahan || {}) },
+        sms: { ...DEFAULT_API_SETTINGS.sms, ...(dbSettings.sms || {}) },
+        payment: {
+          ...DEFAULT_API_SETTINGS.payment,
+          ...(dbSettings.payment || {}),
+          // Environment variables from GCP Secret Manager are strictly authoritative
+          ...(process.env.RAZORPAY_KEY_ID ? { keyId: process.env.RAZORPAY_KEY_ID.trim() } : {}),
+          ...(process.env.RAZORPAY_KEY_SECRET ? { keySecret: process.env.RAZORPAY_KEY_SECRET.trim() } : {}),
+          ...(process.env.RAZORPAY_WEBHOOK_SECRET ? { webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET.trim() } : {}),
+          ...(process.env.RAZORPAY_MODE ? { mode: process.env.RAZORPAY_MODE.trim() } : {})
+        }
       };
     }
   } catch (e) {
@@ -59,7 +103,17 @@ loadApiSettingsFromDb().catch(() => {});
  * Get active API settings from memory or default
  */
 function getApiSettings() {
-  return cachedApiSettings;
+  const creds = getPaymentCredentials();
+  return {
+    ...cachedApiSettings,
+    payment: {
+      ...cachedApiSettings.payment,
+      keyId: creds.keyId,
+      keySecret: creds.keySecret,
+      webhookSecret: creds.webhookSecret,
+      mode: creds.mode
+    }
+  };
 }
 
 /**
@@ -427,19 +481,28 @@ async function sendSmsViaGateway(sessionId, phone, messageType, messageBody) {
  * ------------------------------------------------------------------------
  */
 async function createRazorpayOrder(sessionId, amountInRupees, plate) {
-  const settings = getApiSettings().payment;
+  const { keyId, keySecret, mode } = getPaymentCredentials();
   const amountInPaise = Math.round(amountInRupees * 100);
   const receipt = `rcpt_${sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-14)}`;
 
   // If live or real test credentials provided, attempt real Razorpay Orders API
-  if (settings.keyId && settings.keySecret && !settings.keyId.includes('SmartParking') && !settings.keyId.startsWith('rzp_test_epark_sandbox') && !settings.keyId.startsWith('rzp_test_epark_mock')) {
+  const isRealCredentials = Boolean(
+    keyId &&
+    keySecret &&
+    !keyId.includes('SmartParking') &&
+    !keyId.startsWith('rzp_test_epark_sandbox') &&
+    !keyId.startsWith('rzp_test_epark_mock')
+  );
+
+  if (isRealCredentials) {
     try {
-      const authHeader = 'Basic ' + Buffer.from(`${settings.keyId}:${settings.keySecret}`).toString('base64');
+      const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
       const res = await fetch('https://api.razorpay.com/v1/orders', {
         method: 'POST',
         headers: {
           'Authorization': authHeader,
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          'User-Agent': 'eParkNiyantran/2.1.0'
         },
         body: JSON.stringify({
           amount: amountInPaise,
@@ -461,28 +524,57 @@ async function createRazorpayOrder(sessionId, amountInRupees, plate) {
           amount: amountInRupees,
           amountInPaise,
           currency: 'INR',
-          keyId: settings.keyId,
+          keyId,
           receipt,
           source: 'Razorpay Orders API'
         };
       }
+
+      // If Razorpay API rejects order, fail closed with structured diagnostic details
+      const errorMsg = orderData.error?.description || orderData.error?.code || `Razorpay order creation rejected (HTTP ${res.status})`;
+      console.error(`[Razorpay Orders API] Order creation rejected (HTTP ${res.status}): ${JSON.stringify(orderData.error || orderData)}`);
+      return {
+        success: false,
+        error: errorMsg,
+        errorCode: orderData.error?.code || `HTTP_${res.status}`,
+        httpStatus: res.status,
+        source: 'Razorpay Orders API'
+      };
     } catch (err) {
-      console.warn(`[Razorpay API] Order creation error: ${err.message}. Using verified sandbox order.`);
+      console.error(`[Razorpay Orders API] Network/Execution error creating order: ${err.message}`);
+      return {
+        success: false,
+        error: `Failed to reach Razorpay gateway: ${err.message}`,
+        errorCode: 'GATEWAY_NETWORK_ERROR',
+        httpStatus: 502,
+        source: 'Razorpay Orders API'
+      };
     }
   }
 
-  // Razorpay Standard Sandbox Order
-  const isLive = process.env.RAZORPAY_MODE === 'live' || settings.mode === 'live';
-  const mockOrderId = `order_${crypto.randomBytes(8).toString('hex')}`;
+  // Local/Offline test harness mock order ONLY (for automated test fixtures when real credentials are intentionally absent)
+  if (process.env.NODE_ENV === 'test' || !process.env.NODE_ENV || process.env.ALLOW_EPHEMERAL_DEMO_SQLITE === 'true') {
+    const isLive = mode === 'live';
+    const mockOrderId = `order_${crypto.randomBytes(8).toString('hex')}`;
+    return {
+      success: true,
+      orderId: mockOrderId,
+      amount: amountInRupees,
+      amountInPaise,
+      currency: 'INR',
+      keyId: keyId || (!isLive ? SANDBOX_KEY_ID : ''),
+      receipt,
+      source: 'Razorpay Sandbox / Test Engine'
+    };
+  }
+
+  // In production / Cloud Run without valid credentials: FAIL CLOSED
   return {
-    success: true,
-    orderId: mockOrderId,
-    amount: amountInRupees,
-    amountInPaise,
-    currency: 'INR',
-    keyId: settings.keyId || (!isLive ? SANDBOX_KEY_ID : ''),
-    receipt,
-    source: 'Razorpay Sandbox / Test Engine'
+    success: false,
+    error: 'Razorpay credentials not configured or incomplete in Secret Manager.',
+    errorCode: 'GATEWAY_CREDENTIALS_MISSING',
+    httpStatus: 500,
+    source: 'Razorpay Gateway Engine'
   };
 }
 
@@ -495,10 +587,8 @@ const SANDBOX_WEBHOOK_SECRET = 'rzp_whsec_sandbox_epark_niyantran_2026_testkey';
  * Never trusts client-supplied payment status, amount, or currency.
  */
 async function fetchRazorpayPayment(paymentId) {
-  const settings = getApiSettings().payment;
-  const keyId = process.env.RAZORPAY_KEY_ID || settings.keyId;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET || settings.keySecret;
-  const isLive = process.env.RAZORPAY_MODE === 'live' || settings.mode === 'live';
+  const { keyId, keySecret, mode } = getPaymentCredentials();
+  const isLive = mode === 'live';
 
   if (!paymentId) {
     return { success: false, error: 'Payment ID is required for server-side verification' };
@@ -509,7 +599,10 @@ async function fetchRazorpayPayment(paymentId) {
     try {
       const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
       const res = await fetch(`https://api.razorpay.com/v1/payments/${paymentId}`, {
-        headers: { 'Authorization': authHeader }
+        headers: {
+          'Authorization': authHeader,
+          'User-Agent': 'eParkNiyantran/2.1.0'
+        }
       });
       if (res.ok) {
         const data = await res.json();
@@ -555,9 +648,9 @@ async function fetchRazorpayPayment(paymentId) {
  * Constant-time comparison ensures protection against timing attacks.
  */
 function verifyRazorpaySignature(orderId, paymentId, signature, secretOverride = null) {
-  const settings = getApiSettings().payment;
-  const isLive = process.env.RAZORPAY_MODE === 'live' || settings.mode === 'live';
-  const secret = secretOverride || process.env.RAZORPAY_KEY_SECRET || settings.keySecret || (!isLive ? SANDBOX_KEY_SECRET : '');
+  const { keySecret, mode } = getPaymentCredentials();
+  const isLive = mode === 'live';
+  const secret = (secretOverride || keySecret || (!isLive ? SANDBOX_KEY_SECRET : '')).trim();
 
   if (!secret) {
     return {
@@ -601,6 +694,7 @@ module.exports = {
   SANDBOX_KEY_ID,
   SANDBOX_KEY_SECRET,
   SANDBOX_WEBHOOK_SECRET,
+  getPaymentCredentials,
   getApiSettings,
   saveApiSettings,
   queryMastersIndiaVahan,

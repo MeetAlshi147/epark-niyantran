@@ -713,6 +713,17 @@ const server = http.createServer(async (req, res) => {
       }
 
       const order = await createRazorpayOrder(sessionId, orderAmount, vehiclePlate);
+      if (!order || !order.success || !order.orderId) {
+        return sendJson(res, order?.httpStatus || 502, {
+          success: false,
+          error: order?.error || 'Failed to create payment order on Razorpay gateway',
+          errorCode: order?.errorCode || 'ORDER_CREATION_FAILED',
+          status: order?.httpStatus || 502,
+          endpoint: '/api/payments/razorpay/order',
+          correlationId: `req_${Date.now()}_${String(sessionId).slice(-6)}`
+        });
+      }
+
       if (order && order.orderId && sessionId && sessionId !== 'TEST') {
         const orderRecordId = 'ORDER-' + order.orderId;
         await db.run(`
@@ -956,7 +967,8 @@ const server = http.createServer(async (req, res) => {
       const settings = getApiSettings().payment;
       const isLive = process.env.RAZORPAY_MODE === 'live' || settings.mode === 'live';
       // Prioritize dedicated webhook secret; fall back gracefully to key secret or sandbox secret in test environments
-      const secret = process.env.RAZORPAY_WEBHOOK_SECRET || settings.webhookSecret || process.env.RAZORPAY_KEY_SECRET || (!isLive ? SANDBOX_WEBHOOK_SECRET : '');
+      const rawSecret = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET || settings.webhookSecret || settings.keySecret || (!isLive ? SANDBOX_WEBHOOK_SECRET : '');
+      const secret = (rawSecret || '').trim();
 
       if (!secret || !signature) {
         return sendJson(res, 400, { success: false, error: 'Webhook secret key or x-razorpay-signature header missing' });

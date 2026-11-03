@@ -1417,6 +1417,56 @@
     </div>
   </div>
 
+  <!-- PAYMENT DIAGNOSTIC MODAL -->
+  <div id="paymentDiagnosticModal" class="modal-backdrop">
+    <div class="modal-card max-w-md">
+      <div class="p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+          <div class="flex items-center space-x-2">
+            <div class="w-8 h-8 rounded-lg bg-rose-500/10 text-rose-500 flex items-center justify-center">
+              <i data-lucide="alert-triangle" class="w-4 h-4"></i>
+            </div>
+            <h3 id="diagModalTitle" class="font-bold text-sm text-[var(--text-primary)]">Payment Diagnostics</h3>
+          </div>
+          <button onclick="closePaymentDiagnosticModal()" class="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <div class="space-y-2.5 text-xs">
+          <div class="p-3 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-2">
+            <div class="flex justify-between">
+              <span class="text-[var(--text-muted)]">Endpoint:</span>
+              <span id="diagModalEndpoint" class="font-mono font-semibold text-[var(--text-primary)]">-</span>
+            </div>
+            <div class="flex justify-between">
+              <span class="text-[var(--text-muted)]">HTTP Status / Code:</span>
+              <span id="diagModalStatus" class="font-mono font-bold text-rose-400">-</span>
+            </div>
+            <div class="flex justify-between">
+              <span class="text-[var(--text-muted)]">Correlation ID:</span>
+              <span id="diagModalCorrId" class="font-mono text-[var(--text-secondary)]">-</span>
+            </div>
+          </div>
+
+          <div class="p-3 rounded-xl bg-rose-500/5 border border-rose-500/20 text-rose-300">
+            <div class="text-[10px] font-bold uppercase tracking-wider text-rose-400 mb-1">Diagnostic Detail</div>
+            <p id="diagModalMessage" class="text-xs leading-relaxed text-[var(--text-primary)] break-words">-</p>
+          </div>
+
+          <div class="p-3 rounded-xl bg-blue-500/5 border border-blue-500/20 text-blue-300 flex items-start space-x-2">
+            <i data-lucide="info" class="w-4 h-4 text-blue-400 flex-shrink-0 mt-0.5"></i>
+            <p id="diagModalAction" class="text-[11px] leading-relaxed text-[var(--text-secondary)]">-</p>
+          </div>
+        </div>
+
+        <div class="flex justify-end space-x-2 pt-2">
+          <button onclick="closePaymentDiagnosticModal()" class="btn-secondary text-xs py-2 px-4">Dismiss</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- TOAST CONTAINER -->
   <div id="toastContainer" class="toast-container"></div>
 
