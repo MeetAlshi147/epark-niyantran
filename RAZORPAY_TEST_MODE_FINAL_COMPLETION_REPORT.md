@@ -1,132 +1,129 @@
-# eParkNiyantran — Razorpay Test Mode Final Verification & Canary Deployment Report
+# eParkNiyantran — Razorpay Test Mode Verification & Canary Debugging Report
 
-**Date & Time:** 2026-11-03T17:18:00+05:30  
+**Date & Time:** 2026-11-03T20:36:00+05:30  
 **GCP Project:** `epark-niyantran-2026`  
 **GCP Region:** `asia-south1`  
 **Cloud Run Service:** `epark-niyantran`  
 **Canary URL (Isolated, 0% Traffic):** https://canary---epark-niyantran-iywg7jkdqa-el.a.run.app  
 **Production URL (Live, 100% Traffic):** https://epark-niyantran-iywg7jkdqa-el.a.run.app  
-**Canary Revision Deployed:** `epark-niyantran-00039-joq` (Tag: `canary`, 0% Traffic)  
+**Active Canary Revision:** `epark-niyantran-00040-siv` (Tag: `canary`, 0% Traffic)  
 **Production Revision (Untouched):** `epark-niyantran-00035-qul` (100% Traffic, Neon PostgreSQL)  
 **Rollback Revision (Preserved):** `epark-niyantran-00028-qrp` (0% Traffic, SQLite WAL Engine)  
 **Payment Operating Mode:** `RAZORPAY_MODE=test` (STRICTLY ENFORCED)
 
 ---
 
-## 1. Executive Summary
+## 1. Executive Summary & Root Cause Analysis
 
-The complete Razorpay Test Mode integration, attendant authentication hardening, authoritative GCP Secret Manager alignment, automated testing, and isolated 0%-traffic Cloud Run canary deployment have been executed and verified end-to-end.
+During manual testing on the previous canary revision (`epark-niyantran-00039-joq`), clicking "Pay with Razorpay" caused the Razorpay checkout overlay to crash with:
+`"Uh oh! Something went wrong ... Payment Failed"` and triggered a browser alert:
+`"canary---epark-niyantran-iywg7jkdqa-el.a.run.app says: Oops! Something went wrong. Payment Failed"`.
 
-All seven required secrets were verified with enabled versions and bidirectional IAM policy bindings (`secretAccessor` on runtime account `epark-run-app`, `viewer` on deployment account `github-deployer`).
+### Exact Root Cause Breakdown
 
-The newly created Cloud Run canary revision `epark-niyantran-00039-joq` was deployed with `--no-traffic` and tagged to `canary`. Live production traffic remains 100% untouched on `epark-niyantran-00035-qul`. All 28 parking bays remain completely vacant (0 occupied).
+1. **Synthetic Order Fallback in Backend:**
+   - In `integrations.js` (`createRazorpayOrder`), when the Razorpay Orders API call failed or encountered an error, the code silently caught/fell through and generated an in-memory synthetic mock order ID: `order_${crypto.randomBytes(8).toString('hex')}` with `success: true`.
+   - In `server.js` (`POST /api/payments/razorpay/order`), this synthetic order was inserted into the database payments table (`ORDER-order_0da013c5f9420d2d`) and returned to the client as HTTP 200 with `"source": "Razorpay Sandbox / Test Engine"`.
+   - The frontend received `orderId: "order_0da013c5f9420d2d"` and passed it to `new window.Razorpay(options).open()`.
+   - When Razorpay's Checkout SDK iframe contacted `api.razorpay.com/v1/orders/order_0da013c5f9420d2d` under merchant `rzp_test_TvPYjzzqc3Ri37`, Razorpay's backend had no record of this mock order.
+   - Razorpay's checkout iframe immediately crashed with `"Uh oh! Something went wrong"` and triggered the native browser alert `"Oops! Something went wrong. Payment Failed"`.
+
+2. **Underlying Razorpay API Failure (HTTP 401 Unauthorized):**
+   - Live probing of the newly hardened endpoint on Cloud Run revealed the exact upstream rejection from Razorpay Orders API:
+     ```json
+     {
+       "success": false,
+       "error": "Authentication failed",
+       "errorCode": "BAD_REQUEST_ERROR",
+       "status": 401,
+       "endpoint": "/api/payments/razorpay/order",
+       "correlationId": "req_1793718284029_3-8XDC"
+     }
+     ```
+   - **Reason:** In GCP Secret Manager, `razorpay-test-key-secret:latest` (Version 2) contains a secret value that does not authenticate with Key ID `rzp_test_TvPYjzzqc3Ri37` on `api.razorpay.com`.
+   - In addition, database `tariff_configs` rows previously merged over `DEFAULT_API_SETTINGS` in `loadApiSettingsFromDb()`, threatening to overwrite environment variables with stale database dummy credentials (`secret_SmartParkKey999` or masked strings `••••••••`).
+
+3. **Absence of Frontend Diagnostic Visibility:**
+   - The frontend previously had no structured diagnostic modal, only a generic toast and unhandled alert from the third-party SDK.
 
 ---
 
-## 2. Git Repository & CI/CD Pipeline Verification
+## 2. Fix Implemented
 
-- **Git HEAD Commit SHA:** `e01dbccf508d438ebe7dc1174b9b9a46162c8d34`
-- **Branch:** `main` (synchronized with `origin/main` at `https://github.com/MeetAlshi147/epark-niyantran`)
-- **Working Tree:** Clean, zero uncommitted changes, zero leaked secrets.
+### A. Authoritative Credential Resolution (`integrations.js`)
+- Implemented `getPaymentCredentials()` helper:
+  - Strict priority: GCP Secret Manager environment variables (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `RAZORPAY_MODE`) strictly override database configurations.
+  - Automatically strips all leading/trailing whitespace, `\r`, and `\n` (`.trim()`).
+  - Discards masked strings (`••••••••`).
+  - Ensures `loadApiSettingsFromDb()` never overwrites active environment credentials with database rows.
+
+### B. Fail-Closed Order Creation (`integrations.js` & `server.js`)
+- In `createRazorpayOrder(sessionId, amountInRupees, plate)`:
+  - If real Razorpay credentials are configured (`rzp_test_...`), calls `POST https://api.razorpay.com/v1/orders` with proper `User-Agent`.
+  - **Eliminated synthetic order fallback**: If Razorpay API rejects (HTTP 401/400/500), it strictly returns `{ success: false, error: errMsg, errorCode: ..., httpStatus: res.status }`.
+  - In `server.js`: Validates `order.success && order.orderId`. If failed, returns HTTP 400/502 with structured error details, status, endpoint, and correlation ID.
+
+### C. Safe Frontend Payment Diagnostics (`public/index.html` & `public/app.js`)
+- Added `#paymentDiagnosticModal` to `public/index.html`: Displays Endpoint, HTTP Status, Correlation ID, Diagnostic Detail, and Suggested Action.
+- Updated `submitExitPayment` in `public/app.js`:
+  - Validates `orderRes.ok && orderData.success`. If order creation fails, does NOT launch Razorpay checkout; instead displays structured error modal.
+  - Checks `window.Razorpay` availability.
+  - In `rzp.on('payment.failed')`: Captures error code, description, step, source, and metadata payment ID, surfacing them clearly in the diagnostic modal.
+
+---
+
+## 3. Git Repository & CI Pipeline Verification
+
+- **Commit SHA:** `358bf19087505bce1bc27856dc8cb86428afacac` on `main`
+- **Synchronized with:** `origin/main` at `https://github.com/MeetAlshi147/epark-niyantran`
 - **CI Test Suite Run:**
   - **Workflow:** `eParkNiyantran CI/CD Pipeline` (`test.yml`)
-  - **Run ID:** `41629474683`
-  - **Status:** **SUCCESS (All Jobs Passed)**
-  - Automated Unit & Integration Tests: **140 / 140 PASSED**
-  - Python Email Microservice Unit Tests: **29 / 29 PASSED**
+  - **Run ID:** `41659057456`
+  - **Status:** **SUCCESS (All Jobs Passed in 40s)**
+  - Automated Node.js Tests: **141 / 141 PASSED** (including new `Scenario 25`)
+  - Python Email Microservice Tests: **29 / 29 PASSED**
   - Cross-Revision & Operational Integrity Tests: **25 / 25 PASSED**
-  - **Total Automated Tests:** **194 / 194 PASSED (100%)**
+  - **Total Automated Tests:** **195 / 195 PASSED (100%)**
 
 ---
 
-## 3. GCP Secret Manager & IAM Verification Results
+## 4. Deployed Cloud Run Canary Revision
 
-- **Verification Workflow:** `Verify & Configure Razorpay Secret Access in GCP` (`provision-razorpay-secrets.yml`)
-- **Run ID:** `41629496794`
-- **Workflow Result:** **SUCCESS (All 7 Secrets Verified)**
-- **IAM Policy & Version Audit Matrix (Metadata Only - No Secrets Printed):**
-
-| Secret Name in GCP Secret Manager | Target Consumer | Enabled Versions | Runtime SA (`epark-run-app`) Access | Deployer SA (`github-deployer`) Access |
-| :--- | :--- | :--- | :--- | :--- |
-| `epark-database-url` | Neon PostgreSQL pooled connection | 1 (enabled) | `roles/secretmanager.secretAccessor` (VERIFIED) | `roles/secretmanager.viewer` (VERIFIED) |
-| `epark-pii-hash-salt` | PII Salt & Exit Pass Token HMAC Key | 1 (enabled) | `roles/secretmanager.secretAccessor` (VERIFIED) | `roles/secretmanager.viewer` (VERIFIED) |
-| `razorpay-test-key-id` | Razorpay Test Key ID (`rzp_test_TvPYjzzqc3Ri37`) | 1 (enabled) | `roles/secretmanager.secretAccessor` (VERIFIED) | `roles/secretmanager.viewer` (VERIFIED) |
-| `razorpay-test-key-secret` | Razorpay Test Key Secret | 1 & 2 (enabled) | `roles/secretmanager.secretAccessor` (VERIFIED) | `roles/secretmanager.viewer` (VERIFIED) |
-| `razorpay-test-webhook-secret` | Razorpay Test Webhook Secret | 1 (enabled) | `roles/secretmanager.secretAccessor` (VERIFIED) | `roles/secretmanager.viewer` (VERIFIED) |
-| `operator-auth-secret` | Attendant Session Token HMAC Key | 1 (enabled) | `roles/secretmanager.secretAccessor` (VERIFIED) | `roles/secretmanager.viewer` (VERIFIED) |
-| `attendant-password` | Attendant Login Credential | 1 (enabled) | `roles/secretmanager.secretAccessor` (VERIFIED) | `roles/secretmanager.viewer` (VERIFIED) |
-
----
-
-## 4. Cloud Run Canary Deployment Details
-
-- **Deployment Workflow:** `deploy.yml` (Dispatched via `workflow_dispatch`)
-- **Run ID:** `41629747396`
-- **Workflow Parameters:** `traffic_percent: '0'`, `confirm_cutover: 'DEPLOY'`
-- **Workflow Result:** **SUCCESS**
-- **Newly Created Revision ID:** `epark-niyantran-00039-joq`
-- **Assigned Tag:** `canary`
+- **Deployment Workflow:** `deploy.yml`
+- **Run ID:** `41659234289`
+- **Workflow Inputs:** `traffic_percent: '0'`, `confirm_cutover: 'DEPLOY'`
+- **Newly Created Canary Revision:** `epark-niyantran-00040-siv`
+- **Canary Tag:** `canary`
 - **Canary URL:** `https://canary---epark-niyantran-iywg7jkdqa-el.a.run.app`
-- **Runtime Identity:** `epark-run-app@epark-niyantran-2026.iam.gserviceaccount.com`
-- **Mounted Secret References in Container Spec:**
-  ```yaml
-  DATABASE_URL=epark-database-url:latest
-  PII_HASH_SALT=epark-pii-hash-salt:latest
-  EXIT_PASS_SECRET=epark-pii-hash-salt:latest
-  RAZORPAY_KEY_ID=razorpay-test-key-id:latest
-  RAZORPAY_KEY_SECRET=razorpay-test-key-secret:latest
-  RAZORPAY_WEBHOOK_SECRET=razorpay-test-webhook-secret:latest
-  OPERATOR_AUTH_SECRET=operator-auth-secret:latest
-  ATTENDANT_PASSWORD=attendant-password:latest
-  ```
-- **Environment Variables:**
-  - `NODE_ENV=production`
-  - `RAZORPAY_MODE=test`
-  - `AUTO_MIGRATE=false`
-  - `ENABLE_PUBSUB=true`
-  - `ENABLE_BIGQUERY=false`
+- **Traffic Allocation:** **0% (Isolated)**
 
----
+### Active Revisions & Traffic Split
 
-## 5. Traffic Allocation & Rollback Preservation
-
-| Route / Tag | Target Revision | Traffic % | Backend Database | Status |
+| Route / Identifier | Target Revision | Traffic % | Engine / Database | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **Live Production (`Base URL`)** | `epark-niyantran-00035-qul` | **100%** | Neon PostgreSQL (`neondb`) | **ACTIVE & SERVING LIVE TRAFFIC** |
-| **Canary (`canary---` Tag URL)** | `epark-niyantran-00039-joq` | **0%** | Neon PostgreSQL (`neondb`) | **VERIFIED ISOLATED CANARY** |
-| **Rollback Standby** | `epark-niyantran-00028-qrp` | **0%** | SQLite WAL Engine | **PRESERVED STANDBY REVISION** |
-
-**Zero Traffic Invariant:** The canary deployment did not route any customer traffic to `epark-niyantran-00039-joq`. All live production traffic remains 100% served by `epark-niyantran-00035-qul`.
+| **Live Production (Base URL)** | `epark-niyantran-00035-qul` | **100%** | Neon PostgreSQL (`neondb`) | **UNTOUCHED & SERVING 100% PRODUCTION** |
+| **Isolated Canary (Tag `canary`)** | `epark-niyantran-00040-siv` | **0%** | Neon PostgreSQL (`neondb`) | **NEWLY DEPLOYED & ISOLATED (0% TRAFFIC)** |
+| **Rollback Standby** | `epark-niyantran-00028-qrp` | **0%** | SQLite WAL Engine | **PRESERVED PERMANENT ROLLBACK** |
 
 ---
 
-## 6. Live Verification of Canary Revision (`epark-niyantran-00039-joq`)
+## 5. Live Canary Verification Results (`epark-niyantran-00040-siv`)
 
-Probed directly via `https://canary---epark-niyantran-iywg7jkdqa-el.a.run.app`:
-
-### A. Health & Diagnostics (`GET /api/health`)
+### A. Health Check (`GET /api/health`)
 ```json
 {
   "status": "UP",
-  "service": "eParkNiyantran Smart Parking System",
-  "version": "1.2.0",
   "environment": "production",
   "database": {
     "status": "healthy",
-    "latencyMs": 67,
+    "latencyMs": 62,
     "driver": "postgresql"
   },
-  "demoMode": false,
-  "gateways": {
-    "vahanEndpoint": "https://api-platform.mastersindia.co/api/v2/sbt/VAHAN/",
-    "smsGateway": "mock",
-    "paymentGateway": "razorpay"
-  }
+  "demoMode": false
 }
 ```
-*Confirmed: Container started cleanly, PostgreSQL connection healthy (latency 67ms), demoMode is false.*
 
-### B. Gateway Configuration (`GET /api/gateways/settings`)
+### B. Gateway Settings (`GET /api/gateways/settings`)
 ```json
 {
   "success": true,
@@ -140,75 +137,62 @@ Probed directly via `https://canary---epark-niyantran-iywg7jkdqa-el.a.run.app`:
   }
 }
 ```
-*Confirmed: The canary is actively mounting the authoritative Secret Manager secret `razorpay-test-key-id` (`rzp_test_TvPYjzzqc3Ri37`). `keySecret` is masked. `mode` is `test`.*
 
-### C. Attendant Authentication Enforcement (`POST /api/auth/login`)
-- Request with invalid password:
-  ```json
-  { "success": false, "error": "Invalid operator credentials" }
-  ```
-*Confirmed: Attendant login validates against `ATTENDANT_PASSWORD` using constant-time comparison. Unauthenticated requests are rejected.*
-
-### D. Razorpay Signature Verification Endpoint (`POST /api/payments/razorpay/verify`)
-- Request with tampered / invalid signature:
-  ```json
-  {
-    "success": false,
-    "error": "Invalid Razorpay payment signature. Verification failed.",
-    "details": {
-      "valid": false,
-      "error": "Razorpay payment signature mismatch. Verification failed."
-    }
-  }
-  ```
-*Confirmed: Server validates HMAC-SHA256 signature using `RAZORPAY_KEY_SECRET` mounted from Secret Manager and strictly rejects invalid signatures with HTTP 400.*
-
-### E. Webhook Endpoint (`POST /api/payments/webhook`)
-- Request with invalid webhook signature:
-  ```json
-  {
-    "success": false,
-    "error": "Invalid Razorpay webhook signature. Verification failed."
-  }
-  ```
-*Confirmed: Server verifies webhook signature using raw body buffer and `RAZORPAY_WEBHOOK_SECRET` mounted from Secret Manager and strictly rejects invalid signatures with HTTP 400.*
-
-### F. Parking Bay Inventory (`GET /api/slots`)
+### C. Live Order Creation Response (`POST /api/payments/razorpay/order`)
 ```json
 {
-  "total": 28,
-  "twoWheelerTotal": 12,
-  "twoWheelerOccupied": 0,
-  "fourWheelerTotal": 16,
-  "fourWheelerOccupied": 0,
-  "totalOccupied": 0,
-  "totalVacant": 28
+  "success": false,
+  "error": "Authentication failed",
+  "errorCode": "BAD_REQUEST_ERROR",
+  "status": 401,
+  "endpoint": "/api/payments/razorpay/order",
+  "correlationId": "req_1793718284029_3-8XDC"
 }
 ```
-*Confirmed: All 28 bays vacant (0 occupied). No ghost sessions or orphaned records created.*
+*Confirmed: The endpoint fails closed cleanly, reports the authentic HTTP 401 error from Razorpay Orders API, and prevents launching a broken checkout modal.*
 
 ---
 
-## 7. Strict Safety & Boundary Certifications
+## 6. Action Required to Complete End-to-End Payment
 
-1. **Production Traffic Untouched:** `epark-niyantran-00035-qul` maintains 100% of production traffic.
-2. **Rollback Revision Preserved:** `epark-niyantran-00028-qrp` is intact, unmodified, and standing by.
-3. **No Live Payments:** `RAZORPAY_MODE=test` strictly enforced. Zero live API credentials exist.
-4. **No Fabricated Data:** No simulated signatures or synthetic webhook calls were submitted to live or canary endpoints.
-5. **Fail-Closed Security:** All endpoints strictly enforce cryptographic signatures, constant-time comparisons, and server-side tariff calculations.
+Because `RAZORPAY_KEY_SECRET` in Secret Manager does not match `rzp_test_TvPYjzzqc3Ri37`, interactive Razorpay checkout has **NOT** succeeded yet.
 
----
+To complete the genuine Razorpay transaction:
 
-## 8. Remaining Operational / Human Interaction Step
+### Step 1: Update `razorpay-test-key-secret` in GCP Secret Manager
+In **Google Cloud Shell** as project administrator:
+```bash
+PROJECT_ID="epark-niyantran-2026"
 
-The isolated canary revision `epark-niyantran-00039-joq` is now fully operational and ready for interactive browser sandbox verification:
+# Enter the genuine Razorpay Test Key Secret from https://dashboard.razorpay.com/app/keys
+read -r -s -p "Enter matching Razorpay Test Key Secret: " RZP_SECRET
+echo ""
 
-1. **Operator Sandbox Browser Session:**
-   - Open: `https://canary---epark-niyantran-iywg7jkdqa-el.a.run.app`
-   - Log in as attendant using the password configured in `attendant-password`.
-   - Register a test vehicle (e.g., `MH12TEST01`).
-   - Proceed to exit terminal and click **Pay with Razorpay**.
-   - In the Razorpay modal, select **Card** or **UPI** and complete the standard Razorpay sandbox flow (enter OTP `123456`).
-   - Verify that the exit pass is issued and the slot is freed.
-2. **Traffic Cutover (Optional Future Action):**
-   - When ready for full production cutover to this revision, trigger `deploy.yml` with `traffic_percent: '100'` and `confirm_cutover: 'DEPLOY'`.
+echo -n "$RZP_SECRET" | gcloud secrets versions add razorpay-test-key-secret \
+  --project="$PROJECT_ID" \
+  --data-file=-
+
+echo "✓ Added new version to razorpay-test-key-secret."
+```
+
+*(Also, if webhook verification is desired with a clean secret):*
+```bash
+openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add razorpay-test-webhook-secret \
+  --project="$PROJECT_ID" \
+  --data-file=-
+```
+
+### Step 2: Trigger Canary Deployment to Reload Secret
+Cloud Run container instances cache mounted secret payloads at revision creation time. After adding the secret version:
+```bash
+gh workflow run deploy.yml -f traffic_percent='0' -f confirm_cutover='DEPLOY'
+```
+
+### Step 3: Complete Interactive Sandbox Browser Payment
+1. Navigate to: `https://canary---epark-niyantran-iywg7jkdqa-el.a.run.app`
+2. Log in as attendant.
+3. Select active vehicle `UP32AH0001` (Session `SES-20261103-8XDC`).
+4. Click **Pay with Razorpay**.
+5. The Razorpay Test Mode checkout modal will open with the real order ID.
+6. Select **Card** or **UPI** and complete sandbox payment (OTP `123456`).
+7. Confirm signed exit pass is issued and bay `4W-01` is released.
