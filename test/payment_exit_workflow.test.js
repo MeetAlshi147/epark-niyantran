@@ -16,6 +16,7 @@ const {
   toPaise,
   fromPaise
 } = require('../billing');
+const { getOperatorTokenSecret } = require('../security');
 
 const TEST_RAZORPAY_SECRET = 'test_razorpay_secret_key_12345';
 process.env.RAZORPAY_KEY_SECRET = TEST_RAZORPAY_SECRET;
@@ -73,11 +74,17 @@ test('SETUP: Start test server for Payment-Before-Exit verification', async () =
   baseUrl = `http://127.0.0.1:${serverPort}`;
 });
 
-test('Scenario 1: Zero-charge session (< 15 min free tier) exits directly without Razorpay', async () => {
+test('Scenario 1: Zero-charge session (< 15 min free tier) requires verified attendant authorization', async () => {
   const sessId = 'SES-ZERO-' + Date.now();
   const plate = 'MH12ZERO01';
   const slotId = '4W-03';
   const entryTime = new Date(Date.now() - 10 * 60 * 1000).toISOString(); // 10 mins ago (< 15m)
+
+  // Pre-test cleanup for deterministic isolation
+  await db.run('DELETE FROM evidence WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate = ?)', plate);
+  await db.run('DELETE FROM payments WHERE vehicle_plate = ?', plate);
+  await db.run('DELETE FROM sessions WHERE vehicle_plate = ?', plate);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
 
   // Seed vehicle, session, slot
   await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
@@ -87,29 +94,87 @@ test('Scenario 1: Zero-charge session (< 15 min free tier) exits directly withou
   `, sessId, plate, slotId, entryTime, entryTime);
   await db.run('UPDATE slots SET is_occupied = 1, current_session_id = ? WHERE slot_id = ?', sessId, slotId);
 
-  // Check Bill API
+  // Check Bill API: qualifies for zero-charge complimentary tier
   const billRes = await makeRequest('GET', `/api/sessions/${sessId}/bill`);
   assert.strictEqual(billRes.statusCode, 200);
   assert.strictEqual(billRes.body.is_zero_charge, true);
   assert.strictEqual(billRes.body.invoice.totalAmount, 0);
   assert.strictEqual(billRes.body.invoice.tierLabel, '< 15 minutes');
 
-  // Attempt exit directly: must succeed without Razorpay
-  const exitRes = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {});
-  assert.strictEqual(exitRes.statusCode, 200);
-  assert.strictEqual(exitRes.body.status, 'COMPLETED');
-  assert.strictEqual(exitRes.body.slot_freed, slotId);
-  assert.strictEqual(exitRes.body.total_amount, 0);
+  // Negative Test 1: Unauthenticated exit attempt is strictly rejected (HTTP 401)
+  const unauthExit = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {});
+  assert.strictEqual(unauthExit.statusCode, 401, 'Unauthenticated exit must return 401 Unauthorized');
+  assert.strictEqual(unauthExit.body.success, false);
+  assert.ok(unauthExit.body.error.includes('Unauthorized'));
+
+  // Negative Test 2: Spoofed operator ID in body or header is strictly rejected (HTTP 401)
+  const spoofedExit = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {
+    operator_id: 'OP-ATTENDANT-01'
+  }, {
+    'x-operator-id': 'OP-ATTENDANT-01'
+  });
+  assert.strictEqual(spoofedExit.statusCode, 401, 'Spoofed operator ID without cryptographic token must return 401');
+  assert.strictEqual(spoofedExit.body.success, false);
+
+  // Verify slot remains OCCUPIED after rejected unauthenticated attempts
+  const slotStillOccupied = await db.get('SELECT is_occupied, current_session_id FROM slots WHERE slot_id = ?', slotId);
+  assert.strictEqual(slotStillOccupied.is_occupied, 1, 'Slot must NOT be released for unauthenticated exit attempt');
+
+  // Negative Test 3: Tampered or invalid token is strictly rejected (HTTP 401)
+  const tamperedExit = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {}, {
+    'Authorization': 'Bearer eyJhbGciOiJIUzI1NiJ9.invalid.signature'
+  });
+  assert.strictEqual(tamperedExit.statusCode, 401, 'Tampered token must return 401');
+
+  // Negative Test 4: Wrong attendant credentials strictly rejected (HTTP 401)
+  const wrongPassRes = await makeRequest('POST', '/api/auth/login', {
+    username: 'OP-ATTENDANT-01',
+    password: 'wrong-insecure-password'
+  });
+  assert.strictEqual(wrongPassRes.statusCode, 401, 'Wrong password must return 401');
+  assert.strictEqual(wrongPassRes.body.success, false);
+
+  // Negative Test 5: Missing credentials rejected (HTTP 400)
+  const missingCredsRes = await makeRequest('POST', '/api/auth/login', {
+    username: 'OP-ATTENDANT-01'
+  });
+  assert.strictEqual(missingCredsRes.statusCode, 400, 'Missing password must return 400');
+
+  // Positive Test: Authenticate attendant via /api/auth/login to obtain verified token
+  const loginRes = await makeRequest('POST', '/api/auth/login', {
+    username: 'OP-ATTENDANT-01',
+    password: 'test-attendant-password-2026'
+  });
+  assert.strictEqual(loginRes.statusCode, 200);
+  assert.strictEqual(loginRes.body.success, true);
+  assert.strictEqual(loginRes.body.operator_id, 'OP-ATTENDANT-01');
+  assert.ok(loginRes.body.token, 'Must return signed operator session token');
+
+  const operatorToken = loginRes.body.token;
+
+  // Attempt exit with verified attendant token: must succeed under under-15-minute complimentary tier
+  const authExit = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {}, {
+    'Authorization': `Bearer ${operatorToken}`
+  });
+  assert.strictEqual(authExit.statusCode, 200, 'Authenticated exit must succeed with HTTP 200');
+  assert.strictEqual(authExit.body.status, 'COMPLETED');
+  assert.strictEqual(authExit.body.slot_freed, slotId);
+  assert.strictEqual(authExit.body.total_amount, 0);
 
   // Verify slot is freed in database
   const slot = await db.get('SELECT is_occupied, current_session_id FROM slots WHERE slot_id = ?', slotId);
-  assert.strictEqual(slot.is_occupied, 0);
+  assert.strictEqual(slot.is_occupied, 0, 'Slot must be released upon authenticated complimentary exit');
   assert.strictEqual(slot.current_session_id, null);
 
+  // Verify audit log has recorded the authenticated operator identity
+  const auditRow = await db.get('SELECT * FROM audit_events WHERE entity_id = ? ORDER BY timestamp DESC LIMIT 1', sessId);
+  assert.ok(auditRow, 'Audit event must exist for completed exit');
+  assert.strictEqual(auditRow.operator_id, 'OP-ATTENDANT-01', 'Audit log must record verified operator identity');
+
   // Clean up
-  await db.run('DELETE FROM evidence WHERE session_id = ?', sessId);
-  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
-  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM evidence WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate = ?)', plate);
+  await db.run('DELETE FROM payments WHERE vehicle_plate = ?', plate);
+  await db.run('DELETE FROM sessions WHERE vehicle_plate = ?', plate);
   await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
 });
 
@@ -118,6 +183,12 @@ test('Scenario 2: Unpaid session is strictly rejected at exit gate (402 Payment 
   const plate = 'MH12UNPAID';
   const slotId = '4W-04';
   const entryTime = new Date(Date.now() - 45 * 60 * 1000).toISOString(); // 45 mins ago (₹100 slab)
+
+  // Pre-test cleanup for deterministic isolation
+  await db.run('DELETE FROM evidence WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate = ?)', plate);
+  await db.run('DELETE FROM payments WHERE vehicle_plate = ?', plate);
+  await db.run('DELETE FROM sessions WHERE vehicle_plate = ?', plate);
+  await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
 
   await db.run('INSERT OR REPLACE INTO vehicles (plate, category, created_at) VALUES (?, ?, ?)', plate, '4W', entryTime);
   await db.run(`
@@ -133,13 +204,23 @@ test('Scenario 2: Unpaid session is strictly rejected at exit gate (402 Payment 
   assert.strictEqual(exitRes.body.requires_payment, true);
   assert.strictEqual(exitRes.body.total_amount, 100);
 
+  // Attempt exit even WITH authenticated attendant token: must still return 402 Payment Required (strict payment validation)
+  const loginRes = await makeRequest('POST', '/api/auth/login', { username: 'OP-ATTENDANT-01', password: 'test-attendant-password-2026' });
+  const authExitRes = await makeRequest('POST', `/api/sessions/${sessId}/exit`, {}, {
+    'Authorization': `Bearer ${loginRes.body.token}`
+  });
+  assert.strictEqual(authExitRes.statusCode, 402, 'Attendant token cannot bypass payment for billable session');
+  assert.strictEqual(authExitRes.body.requires_payment, true);
+
   // Verify slot remains OCCUPIED
   const slot = await db.get('SELECT is_occupied, current_session_id FROM slots WHERE slot_id = ?', slotId);
   assert.strictEqual(slot.is_occupied, 1, 'Slot must NOT be released for unpaid vehicle');
   assert.strictEqual(slot.current_session_id, sessId);
 
   // Clean up
-  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM evidence WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate = ?)', plate);
+  await db.run('DELETE FROM payments WHERE vehicle_plate = ?', plate);
+  await db.run('DELETE FROM sessions WHERE vehicle_plate = ?', plate);
   await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
   await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
 });
@@ -491,9 +572,9 @@ test('Scenario 10: Zero-charge session with outstanding authorized fine is stric
   assert.strictEqual(exitSecond.body.slot_freed, slotId);
 
   // Clean up
-  await db.run('DELETE FROM evidence WHERE session_id = ?', sessId);
-  await db.run('DELETE FROM payments WHERE session_id = ?', sessId);
-  await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
+  await db.run('DELETE FROM evidence WHERE session_id IN (SELECT session_id FROM sessions WHERE vehicle_plate = ?)', plate);
+  await db.run('DELETE FROM payments WHERE vehicle_plate = ?', plate);
+  await db.run('DELETE FROM sessions WHERE vehicle_plate = ?', plate);
   await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
   await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
 });
@@ -1187,6 +1268,41 @@ test('Scenario 23: Complete Payment & Session Entity Persistence Validation in D
   await db.run('DELETE FROM sessions WHERE session_id = ?', sessId);
   await db.run('DELETE FROM vehicles WHERE plate = ?', plate);
   await db.run('UPDATE slots SET is_occupied = 0, current_session_id = NULL WHERE slot_id = ?', slotId);
+});
+
+test('Scenario 24: Fail-closed attendant authentication in production mode when secrets are missing', async () => {
+  const origEnv = process.env.NODE_ENV;
+  const origOpSecret = process.env.OPERATOR_AUTH_SECRET;
+  const origAttPassword = process.env.ATTENDANT_PASSWORD;
+
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.OPERATOR_AUTH_SECRET;
+    delete process.env.ATTENDANT_PASSWORD;
+
+    // 1. getOperatorTokenSecret() must strictly throw in production when OPERATOR_AUTH_SECRET is missing
+    assert.throws(() => {
+      getOperatorTokenSecret();
+    }, /CRITICAL SECURITY: Dedicated OPERATOR_AUTH_SECRET is required in production environment/);
+
+    // 2. /api/auth/login must return HTTP 500 when ATTENDANT_PASSWORD is not configured in production
+    const loginRes = await makeRequest('POST', '/api/auth/login', {
+      username: 'attendant',
+      password: 'any-password'
+    });
+    assert.strictEqual(loginRes.statusCode, 500);
+    assert.strictEqual(loginRes.body.error, 'Attendant authentication is not configured in production.');
+
+    // 3. When OPERATOR_AUTH_SECRET is provided in production, getOperatorTokenSecret() returns it
+    process.env.OPERATOR_AUTH_SECRET = 'my-prod-operator-secret-999';
+    assert.strictEqual(getOperatorTokenSecret(), 'my-prod-operator-secret-999');
+  } finally {
+    process.env.NODE_ENV = origEnv;
+    if (origOpSecret) process.env.OPERATOR_AUTH_SECRET = origOpSecret;
+    else delete process.env.OPERATOR_AUTH_SECRET;
+    if (origAttPassword) process.env.ATTENDANT_PASSWORD = origAttPassword;
+    else delete process.env.ATTENDANT_PASSWORD;
+  }
 });
 
 test('TEARDOWN: Stop test server', async () => {

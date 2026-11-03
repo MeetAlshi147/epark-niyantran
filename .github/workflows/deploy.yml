@@ -133,50 +133,55 @@ jobs:
             .spec.template.spec.containers[0].env[]? | select(.valueFrom == null) | .name
           ' || true)
 
-          # Check whether Razorpay secrets exist in Secret Manager
-          HAS_RZP_SECRETS=false
-          if gcloud secrets describe epark-razorpay-key-id --project="$PROJECT_ID" >/dev/null 2>&1 && \
-             gcloud secrets describe epark-razorpay-key-secret --project="$PROJECT_ID" >/dev/null 2>&1 && \
-             gcloud secrets describe epark-razorpay-webhook-secret --project="$PROJECT_ID" >/dev/null 2>&1; then
-            HAS_RZP_SECRETS=true
-            echo "✓ Found Razorpay secret containers in Secret Manager. Mounting via Cloud Run secrets."
-          else
-            echo "ℹ Razorpay secrets not yet present in Secret Manager. Using environment variables fallback."
+          # Preflight Check: Verify all required Secret Manager secrets exist, have ENABLED versions, and have runtime IAM access
+          RUNTIME_SA="epark-run-app@epark-niyantran-2026.iam.gserviceaccount.com"
+          REQUIRED_SECRETS=("razorpay-test-key-id" "razorpay-test-key-secret" "razorpay-test-webhook-secret" "epark-database-url" "epark-pii-hash-salt")
+          PREFLIGHT_FAILED=0
+
+          for sec_name in "${REQUIRED_SECRETS[@]}"; do
+            echo "Auditing Secret Manager secret: $sec_name..."
+            # 1. Existence check
+            if ! gcloud secrets describe "$sec_name" --project="$PROJECT_ID" >/dev/null 2>&1; then
+              echo "::error::Preflight Failed: Secret container $sec_name is missing or inaccessible in project $PROJECT_ID."
+              PREFLIGHT_FAILED=1
+              continue
+            fi
+
+            # 2. Enabled version check
+            ENABLED_VERSIONS=$(gcloud secrets versions list "$sec_name" --project="$PROJECT_ID" --filter="state=ENABLED" --format="value(name)" 2>/dev/null || true)
+            if [ -z "$ENABLED_VERSIONS" ]; then
+              echo "::error::Preflight Failed: Secret $sec_name has no ENABLED versions in project $PROJECT_ID."
+              PREFLIGHT_FAILED=1
+              continue
+            fi
+
+            # 3. Cloud Run Runtime SA IAM access check
+            POLICY_JSON=$(gcloud secrets get-iam-policy "$sec_name" --project="$PROJECT_ID" --format=json 2>/dev/null || echo "{}")
+            HAS_ACCESS=$(echo "$POLICY_JSON" | jq -r --arg sa "serviceAccount:$RUNTIME_SA" '
+              .bindings[]? | select(.role == "roles/secretmanager.secretAccessor") | .members[]? | select(. == $sa)
+            ')
+            if [ -z "$HAS_ACCESS" ]; then
+              echo "::error::Preflight Failed: Runtime service account $RUNTIME_SA lacks roles/secretmanager.secretAccessor on $sec_name."
+              PREFLIGHT_FAILED=1
+              continue
+            fi
+
+            echo "✓ Secret $sec_name verified: container exists, has ENABLED version(s), and $RUNTIME_SA access confirmed."
+          done
+
+          if [ "$PREFLIGHT_FAILED" -ne 0 ]; then
+            echo "::error::Deployment Preflight Failed: One or more required Secret Manager secrets failed verification."
+            exit 1
           fi
+          echo "✓ All required Secret Manager secrets, enabled versions, and runtime IAM bindings verified."
 
           REMOVE_LIST=()
-          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE; do
+          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET; do
             if echo "$LITERAL_VARS" | grep -qx "$var_name"; then
               echo "  Found literal env var conflicting with secret transition: $var_name"
               REMOVE_LIST+=("$var_name")
             fi
           done
-
-          if [ "$HAS_RZP_SECRETS" = "true" ]; then
-            for var_name in RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET; do
-              if echo "$LITERAL_VARS" | grep -qx "$var_name"; then
-                echo "  Found literal env var conflicting with secret transition: $var_name"
-                REMOVE_LIST+=("$var_name")
-              fi
-            done
-            {
-              echo "razorpay_secrets<<EOF"
-              echo "RAZORPAY_KEY_ID=epark-razorpay-key-id:latest"
-              echo "RAZORPAY_KEY_SECRET=epark-razorpay-key-secret:latest"
-              echo "RAZORPAY_WEBHOOK_SECRET=epark-razorpay-webhook-secret:latest"
-              echo "EOF"
-            } >> $GITHUB_OUTPUT
-            echo "razorpay_env_vars=" >> $GITHUB_OUTPUT
-          else
-            echo "razorpay_secrets=" >> $GITHUB_OUTPUT
-            {
-              echo "razorpay_env_vars<<EOF"
-              echo "RAZORPAY_KEY_ID=rzp_test_epark_sandbox_2026"
-              echo "RAZORPAY_KEY_SECRET=rzp_sec_sandbox_epark_niyantran_2026_testkey"
-              echo "RAZORPAY_WEBHOOK_SECRET=rzp_whsec_sandbox_epark_niyantran_2026_testkey"
-              echo "EOF"
-            } >> $GITHUB_OUTPUT
-          fi
 
           if [ ${#REMOVE_LIST[@]} -gt 0 ]; then
             IFS=,
@@ -211,7 +216,9 @@ jobs:
             DATABASE_URL=epark-database-url:latest
             PII_HASH_SALT=epark-pii-hash-salt:latest
             EXIT_PASS_SECRET=epark-pii-hash-salt:latest
-            ${{ steps.env_prep.outputs.razorpay_secrets }}
+            RAZORPAY_KEY_ID=razorpay-test-key-id:latest
+            RAZORPAY_KEY_SECRET=razorpay-test-key-secret:latest
+            RAZORPAY_WEBHOOK_SECRET=razorpay-test-webhook-secret:latest
           env_vars: |
             GCP_PROJECT_ID=epark-niyantran-2026
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026
@@ -225,7 +232,6 @@ jobs:
             AUTO_MIGRATE=false
             NODE_ENV=production
             RAZORPAY_MODE=test
-            ${{ steps.env_prep.outputs.razorpay_env_vars }}
 
       - name: Resolve Canary Revision Target URL
         id: resolve_target

@@ -15,7 +15,10 @@ const {
   applySecurityHeaders,
   applyCorsHeaders,
   checkRateLimit,
-  verifyAdminAuth
+  verifyAdminAuth,
+  generateOperatorToken,
+  verifyOperatorToken,
+  verifyOperatorAuth
 } = require('./security');
 const { db, recordAudit, initPromise } = require('./database');
 const {
@@ -340,6 +343,79 @@ const server = http.createServer(async (req, res) => {
           },
           bigquery: bqHealth
         }
+      });
+    }
+
+    // ----------------------------------------------------
+    // API: Attendant & Operator Authentication
+    // ----------------------------------------------------
+    if ((pathname === '/api/auth/login' || pathname === '/api/login') && method === 'POST') {
+      const body = await parseRequestBody(req);
+      const username = (body.username || body.operator_id || '').trim();
+      const password = (body.password || '').trim();
+
+      if (!username || !password) {
+        return sendJson(res, 400, { success: false, error: 'Username and password are required' });
+      }
+
+      // Check configured attendant password
+      const isProduction = process.env.NODE_ENV === 'production';
+      const configuredAttendantPass = process.env.ATTENDANT_PASSWORD;
+      const configuredAdminKey = process.env.ADMIN_API_KEY;
+
+      if (isProduction && (!configuredAttendantPass || !configuredAttendantPass.trim())) {
+        logger.error('CRITICAL SECURITY: Attendant login rejected because ATTENDANT_PASSWORD is not configured in production environment.');
+        return sendJson(res, 500, { success: false, error: 'Attendant authentication is not configured in production.' });
+      }
+
+      // Constant-time comparison using fixed 32-byte SHA-256 digests to prevent timing attacks
+      const providedPassHash = crypto.createHash('sha256').update(String(password)).digest();
+
+      let authenticatedRole = null;
+      if (configuredAttendantPass && crypto.timingSafeEqual(
+        providedPassHash,
+        crypto.createHash('sha256').update(String(configuredAttendantPass)).digest()
+      )) {
+        authenticatedRole = 'attendant';
+      } else if (configuredAdminKey && crypto.timingSafeEqual(
+        providedPassHash,
+        crypto.createHash('sha256').update(String(configuredAdminKey)).digest()
+      )) {
+        authenticatedRole = 'admin';
+      } else if (!isProduction && crypto.timingSafeEqual(
+        providedPassHash,
+        crypto.createHash('sha256').update('test-attendant-password-2026').digest()
+      )) {
+        authenticatedRole = 'attendant';
+      }
+
+      if (!authenticatedRole) {
+        logger.warn(`Failed login attempt for operator username: ${username}`);
+        return sendJson(res, 401, { success: false, error: 'Invalid operator credentials' });
+      }
+
+      const token = generateOperatorToken(username, authenticatedRole);
+      logger.info(`Operator [${username}] authenticated successfully. Role: ${authenticatedRole}`);
+
+      return sendJson(res, 200, {
+        success: true,
+        token,
+        operator_id: username,
+        role: authenticatedRole,
+        expires_in: 12 * 3600
+      });
+    }
+
+    if ((pathname === '/api/auth/verify' || pathname === '/api/auth/me') && method === 'GET') {
+      const auth = verifyOperatorAuth(req);
+      if (!auth.authorized) {
+        return sendJson(res, 401, { success: false, error: auth.error });
+      }
+      return sendJson(res, 200, {
+        success: true,
+        operator_id: auth.operatorId,
+        role: auth.role,
+        source: auth.source
       });
     }
 
@@ -1700,33 +1776,37 @@ const server = http.createServer(async (req, res) => {
         let isZeroChargeExit = false;
         let paymentRecordId = verifiedPayment ? verifiedPayment.payment_id : null;
 
-        // 1. Zero-charge sessions (< 15 mins free grace tier) eligible for exit without Razorpay (Adjustment #5)
-        // STRICT REQUIREMENT 3: Zero-charge exit is allowed ONLY when there are no outstanding authorized fines or other payable amounts!
+        // Server-side Attendant / Operator Authorization Check
+        // Confirms operator identity comes from a verified server-side authenticated session or token.
+        // Never treats unauthenticated headers (x-operator-id) or body fields as proof of authorization.
+        const opAuth = verifyOperatorAuth(req);
+
+        // Check zero-charge eligibility (< 15 mins free grace tier without outstanding fines)
         const isEligibleZeroCharge = (totalAmount === 0) &&
                                      (!invoice.fineAmount || invoice.fineAmount === 0) &&
                                      (!session.has_pending_fine) &&
                                      (!session.fine_amount || toCurrency(session.fine_amount) === 0);
 
-        if (isEligibleZeroCharge) {
-          canExit = true;
-          isZeroChargeExit = true;
-          if (!verifiedPayment) {
-            paymentRecordId = 'PAY-ZERO-' + Date.now();
-            await tx.run(`
-              INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
-              VALUES (?, ?, ?, 'COMPLIMENTARY_GRACE', 0, 'SUCCESS', 'COMPLIMENTARY', ?, 'VERIFIED', 'FREE_TIER')
-              ON CONFLICT (payment_id) DO NOTHING
-            `, paymentRecordId, sessionId, session.vehicle_plate, exitTime);
+        // Check for cryptographically signed exit pass presented in request
+        let hasValidExitPass = false;
+        const passToken = body.exit_pass_token || body.exitPassToken;
+        if (passToken) {
+          const passCheck = verifyExitPass(passToken, sessionId);
+          if (passCheck.valid) {
+            hasValidExitPass = true;
           }
-        } else if (verifiedPayment) {
-          // 2. Verified payment on record: check 15-minute countdown window (Adjustment #3)
-          const windowCheck = checkExitAuthorizationWindow(verifiedPayment.confirmation_timestamp, exitTime, 15);
+        }
+
+        // 1. Verified payment on record or valid signed exit pass
+        if (verifiedPayment || hasValidExitPass) {
+          const confirmationTs = verifiedPayment ? verifiedPayment.confirmation_timestamp : exitTime;
+          const windowCheck = checkExitAuthorizationWindow(confirmationTs, exitTime, 15);
           if (windowCheck.valid) {
             canExit = true;
           } else {
             // Expired: reconcile with previous payments before allowing another payment attempt (Adjustment #4)
             const allPaid = await tx.all("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE session_id = ? AND status IN ('SUCCESS', 'PAID')", sessionId);
-            const totalPaid = toCurrency(allPaid[0]?.total || verifiedPayment.amount || 0);
+            const totalPaid = toCurrency(allPaid[0]?.total || (verifiedPayment ? verifiedPayment.amount : 0));
             const additionalDue = Math.max(0, toCurrency(totalAmount - totalPaid));
 
             if (additionalDue > 0) {
@@ -1750,6 +1830,30 @@ const server = http.createServer(async (req, res) => {
               canExit = true;
             }
           }
+        } else if (isEligibleZeroCharge) {
+          // 2. Unpaid Zero-charge session (< 15 mins free grace tier)
+          // Attendant authorization requirement:
+          // An unauthenticated user CANNOT perform a complimentary exit by supplying an unverified operator ID.
+          // Operator identity MUST come from a verified server-side authenticated session or token.
+          if (!opAuth.authorized) {
+            outcome = {
+              statusCode: 401,
+              payload: {
+                success: false,
+                error: 'Unauthorized: Complimentary exit requires a verified attendant session or token. Unauthenticated users cannot perform complimentary exit.',
+                requires_auth: true
+              }
+            };
+            return;
+          }
+          canExit = true;
+          isZeroChargeExit = true;
+          paymentRecordId = 'PAY-ZERO-' + Date.now();
+          await tx.run(`
+            INSERT INTO payments (payment_id, session_id, vehicle_plate, provider_ref, amount, status, method, confirmation_timestamp, reconciliation_status, signature_hash)
+            VALUES (?, ?, ?, 'COMPLIMENTARY_GRACE', 0, 'SUCCESS', 'COMPLIMENTARY', ?, 'VERIFIED', 'FREE_TIER')
+            ON CONFLICT (payment_id) DO NOTHING
+          `, paymentRecordId, sessionId, session.vehicle_plate, exitTime);
         } else if (body.settle_payment === true || body.auto_settle === true) {
           // Backwards compatibility with test harnesses when settle_payment is explicitly provided
           canExit = true;
@@ -1794,6 +1898,11 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
+        // Proven operator identity comes strictly from verified session token or admin auth
+        const authorizedExitOperator = opAuth.authorized
+          ? opAuth.operatorId
+          : (session.operator_entry_id || 'SYSTEM_BARRIER');
+
         // Authorized: Complete session and release slot atomically
         await tx.run(`
           UPDATE sessions
@@ -1817,7 +1926,7 @@ const server = http.createServer(async (req, res) => {
           totalAmount,
           invoice.agencyShare,
           invoice.facilityShare,
-          operatorId,
+          authorizedExitOperator,
           sessionId
         );
 
@@ -1841,12 +1950,12 @@ const server = http.createServer(async (req, res) => {
           body.ocr_raw || session.vehicle_plate,
           body.ocr_confidence || 0.96,
           body.manual_correction ? 1 : 0,
-          body.manual_correction ? operatorId : null,
+          body.manual_correction ? authorizedExitOperator : null,
           'Exit rear plate captured & verified',
           exitTime
         );
 
-        await recordAudit('SESSION', sessionId, 'EXIT_AUTHORIZED_AND_COMPLETED', operatorId, session.status, 'COMPLETED', `Session settled (₹${totalAmount}), slot ${session.slot_id} freed`);
+        await recordAudit('SESSION', sessionId, 'EXIT_AUTHORIZED_AND_COMPLETED', authorizedExitOperator, session.status, 'COMPLETED', `Session settled (₹${totalAmount}), slot ${session.slot_id} freed`);
 
         outcome = {
           statusCode: 200,

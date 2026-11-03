@@ -10,7 +10,8 @@
 // Global Application State
 const state = {
   currentRoute: 'dashboard',
-  currentOperator: 'OP-ATTENDANT-01',
+  token: localStorage.getItem('epark_operator_token') || null,
+  currentOperator: localStorage.getItem('epark_operator_id') || 'OP-ATTENDANT-01',
   currentUser: {
     name: 'Meet Alshi',
     email: 'meetalshi19@gmail.com',
@@ -1542,6 +1543,15 @@ async function submitExitPayment() {
               const verifyData = await verifyRes.json();
               if (verifyData.success) {
                 showToast('Payment Verified', 'Payment confirmed! 15-minute exit authorization pass issued.', 'success');
+                window.dispatchEvent(new CustomEvent('epark:payment-verified', {
+                  detail: {
+                    sessionId,
+                    paymentId: response.razorpay_payment_id,
+                    orderId: response.razorpay_order_id,
+                    signature: response.razorpay_signature,
+                    exitPass: verifyData.exit_pass
+                  }
+                }));
                 await handleExitSessionSelect(sessionId);
               } else {
                 showToast('Payment Error', verifyData.error || 'Verification failed', 'error');
@@ -1617,7 +1627,10 @@ async function submitExitPayment() {
   try {
     const res = await fetch(`/api/sessions/${sessionId}/exit`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(state.token ? { 'Authorization': `Bearer ${state.token}` } : {})
+      },
       body: JSON.stringify({
         settle_payment: payMethod === 'CASH',
         payment_method: payMethod,
@@ -1754,11 +1767,36 @@ function closeProfileModal() {
   document.getElementById('profileModal')?.classList.remove('open');
 }
 
-function handleLoginSubmit() {
+async function handleLoginSubmit() {
   const user = document.getElementById('loginUsername')?.value.trim();
-  state.currentOperator = user || 'OP-ATTENDANT-01';
-  showToast('Authenticated', `Signed in as ${user}`, 'success');
-  navigateTo('dashboard');
+  const pass = document.getElementById('loginPassword')?.value.trim();
+
+  if (!user || !pass) {
+    showToast('Login Error', 'Username and password are required', 'warning');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: user, password: pass })
+    });
+    const data = await res.json();
+
+    if (res.ok && data.success) {
+      state.token = data.token;
+      state.currentOperator = data.operator_id;
+      localStorage.setItem('epark_operator_token', data.token);
+      localStorage.setItem('epark_operator_id', data.operator_id);
+      showToast('Authenticated', `Signed in as ${data.operator_id} (${data.role})`, 'success');
+      navigateTo('dashboard');
+    } else {
+      showToast('Login Failed', data.error || 'Invalid attendant credentials', 'error');
+    }
+  } catch (err) {
+    showToast('Login Error', err.message, 'error');
+  }
 }
 
 function handleRegisterSubmit() {
@@ -1771,6 +1809,10 @@ function handleRegisterSubmit() {
 }
 
 function handleLogout() {
+  state.token = null;
+  state.currentOperator = null;
+  localStorage.removeItem('epark_operator_token');
+  localStorage.removeItem('epark_operator_id');
   showToast('Logged Out', 'Session terminated safely', 'info');
   navigateTo('login');
 }

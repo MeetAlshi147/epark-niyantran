@@ -122,9 +122,188 @@ function verifyAdminAuth(req) {
   return { authorized: false, error: 'Unauthorized: Invalid Admin API Key' };
 }
 
+// -----------------------------------------------------------------------------
+// Attendant / Operator Server-Side Session Token Authentication
+// -----------------------------------------------------------------------------
+
+/**
+ * Resolve dedicated secret for attendant/operator token signing and verification.
+ * Strict Requirement:
+ * In production mode, OPERATOR_AUTH_SECRET must be explicitly configured.
+ * Unrelated secrets (such as PII_HASH_SALT or EXIT_PASS_SECRET) must never be silently reused.
+ */
+function getOperatorTokenSecret() {
+  const secret = process.env.OPERATOR_AUTH_SECRET;
+  if (!secret || !secret.trim()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('CRITICAL SECURITY: Dedicated OPERATOR_AUTH_SECRET is required in production environment.');
+    }
+    return 'dev-test-operator-auth-token-secret-2026';
+  }
+  return secret.trim();
+}
+
+/**
+ * Generate a cryptographically signed session token for an authenticated operator
+ *
+ * @param {string} operatorId - Normalized operator username/ID (e.g. OP-ATTENDANT-01)
+ * @param {string} role - Role assigned to operator ('attendant', 'supervisor', 'admin')
+ * @param {number} expiresInMs - Token validity duration in milliseconds (default: 12 hours)
+ * @returns {string} Encoded token: "<base64Payload>.<hmacSignature>"
+ */
+function generateOperatorToken(operatorId, role = 'attendant', expiresInMs = 12 * 60 * 60 * 1000) {
+  if (!operatorId || typeof operatorId !== 'string') {
+    throw new Error('Valid operatorId is required to generate operator session token');
+  }
+
+  const tokenSecret = getOperatorTokenSecret();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expSec = nowSec + Math.floor(expiresInMs / 1000);
+
+  const payload = {
+    sub: operatorId.trim(),
+    role: role.trim().toLowerCase(),
+    iat: nowSec,
+    exp: expSec,
+    nonce: crypto.randomBytes(8).toString('hex')
+  };
+
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', tokenSecret)
+    .update(payloadB64)
+    .digest('base64url');
+
+  return `${payloadB64}.${signature}`;
+}
+
+/**
+ * Verify a signed operator session token
+ *
+ * @param {string} token - The "<base64Payload>.<signature>" token string
+ * @returns {object} { valid: boolean, operatorId?: string, role?: string, error?: string }
+ */
+function verifyOperatorToken(token) {
+  if (!token || typeof token !== 'string') {
+    return { valid: false, error: 'Missing operator session token' };
+  }
+
+  const parts = token.trim().split('.');
+  if (parts.length !== 2) {
+    return { valid: false, error: 'Malformed operator token structure' };
+  }
+
+  const [payloadB64, providedSig] = parts;
+
+  let tokenSecret;
+  try {
+    tokenSecret = getOperatorTokenSecret();
+  } catch (err) {
+    return { valid: false, error: err.message };
+  }
+
+  // Recompute expected HMAC signature
+  const expectedSig = crypto
+    .createHmac('sha256', tokenSecret)
+    .update(payloadB64)
+    .digest('base64url');
+
+  // Constant-time signature comparison to prevent timing side channels
+  const providedBuffer = Buffer.from(providedSig);
+  const expectedBuffer = Buffer.from(expectedSig);
+
+  if (providedBuffer.length !== expectedBuffer.length || !crypto.timingSafeEqual(providedBuffer, expectedBuffer)) {
+    return { valid: false, error: 'Invalid operator token signature' };
+  }
+
+  // Parse payload
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch (_) {
+    return { valid: false, error: 'Invalid operator token payload encoding' };
+  }
+
+  // Validate expiration
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!payload.exp || payload.exp < nowSec) {
+    return { valid: false, error: 'Operator session token has expired' };
+  }
+
+  if (!payload.sub) {
+    return { valid: false, error: 'Operator token missing subject identifier' };
+  }
+
+  return {
+    valid: true,
+    operatorId: payload.sub,
+    role: payload.role || 'attendant'
+  };
+}
+
+/**
+ * Middleware: Verify operator authorization from HTTP request
+ *
+ * Strict Requirement:
+ * Operator identity MUST come from a verified server-side authenticated session or token.
+ * Unauthenticated headers (x-operator-id), request body fields (body.operator_id),
+ * or unauthenticated default fallbacks (OP-ATTENDANT-01) are NEVER treated as proof of authorization!
+ *
+ * @param {object} req - HTTP request object
+ * @returns {object} { authorized: boolean, operatorId?: string, role?: string, error?: string, source?: string }
+ */
+function verifyOperatorAuth(req) {
+  const authHeader = req.headers['authorization'] || '';
+  const opTokenHeader = req.headers['x-operator-token'] || '';
+
+  let rawToken = '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    rawToken = authHeader.slice(7).trim();
+  } else if (opTokenHeader) {
+    rawToken = opTokenHeader.trim();
+  }
+
+  // 1. If an operator token was provided, verify its cryptographic signature and validity
+  if (rawToken) {
+    const verified = verifyOperatorToken(rawToken);
+    if (verified.valid) {
+      return {
+        authorized: true,
+        operatorId: verified.operatorId,
+        role: verified.role,
+        source: 'token'
+      };
+    }
+  }
+
+  // 2. Check if an explicit admin key was provided
+  const adminKeyHeader = req.headers['x-admin-key'] || '';
+  if (adminKeyHeader || (rawToken && process.env.ADMIN_API_KEY && rawToken === process.env.ADMIN_API_KEY)) {
+    const adminAuth = verifyAdminAuth(req);
+    if (adminAuth.authorized) {
+      return {
+        authorized: true,
+        operatorId: 'OP-ADMIN',
+        role: 'admin',
+        source: 'admin_key'
+      };
+    }
+  }
+
+  // Strict Fail-Closed: Unauthenticated requests (or spoofed x-operator-id / body.operator_id) are NEVER authorized
+  return {
+    authorized: false,
+    error: 'Unauthorized: Valid attendant session token or admin authorization required'
+  };
+}
+
 module.exports = {
   applySecurityHeaders,
   applyCorsHeaders,
   checkRateLimit,
-  verifyAdminAuth
+  verifyAdminAuth,
+  getOperatorTokenSecret,
+  generateOperatorToken,
+  verifyOperatorToken,
+  verifyOperatorAuth
 };
