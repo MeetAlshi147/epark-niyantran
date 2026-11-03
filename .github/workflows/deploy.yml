@@ -136,7 +136,43 @@ jobs:
           # Preflight Check: Verify all required Secret Manager secrets exist, have ENABLED versions, and have runtime IAM access
           RUNTIME_SA="epark-run-app@epark-niyantran-2026.iam.gserviceaccount.com"
           DEPLOYER_SA="github-deployer@epark-niyantran-2026.iam.gserviceaccount.com"
-          REQUIRED_SECRETS=("razorpay-test-key-id" "razorpay-test-key-secret" "razorpay-test-webhook-secret" "epark-database-url" "epark-pii-hash-salt")
+
+          # Resolve operator auth secret name (supports operator-auth-secret or epark-operator-auth-secret)
+          OP_AUTH_SECRET_NAME=""
+          for candidate in "operator-auth-secret" "epark-operator-auth-secret"; do
+            if gcloud secrets describe "$candidate" --project="$PROJECT_ID" >/dev/null 2>&1; then
+              OP_AUTH_SECRET_NAME="$candidate"
+              break
+            fi
+          done
+          if [ -z "$OP_AUTH_SECRET_NAME" ]; then
+            OP_AUTH_SECRET_NAME="operator-auth-secret"
+          fi
+
+          # Resolve attendant password secret name (supports attendant-password or epark-attendant-password)
+          ATT_PASS_SECRET_NAME=""
+          for candidate in "attendant-password" "epark-attendant-password"; do
+            if gcloud secrets describe "$candidate" --project="$PROJECT_ID" >/dev/null 2>&1; then
+              ATT_PASS_SECRET_NAME="$candidate"
+              break
+            fi
+          done
+          if [ -z "$ATT_PASS_SECRET_NAME" ]; then
+            ATT_PASS_SECRET_NAME="attendant-password"
+          fi
+
+          echo "operator_auth_secret=$OP_AUTH_SECRET_NAME" >> $GITHUB_OUTPUT
+          echo "attendant_password_secret=$ATT_PASS_SECRET_NAME" >> $GITHUB_OUTPUT
+
+          REQUIRED_SECRETS=(
+            "razorpay-test-key-id"
+            "razorpay-test-key-secret"
+            "razorpay-test-webhook-secret"
+            "epark-database-url"
+            "epark-pii-hash-salt"
+            "$OP_AUTH_SECRET_NAME"
+            "$ATT_PASS_SECRET_NAME"
+          )
           PREFLIGHT_FAILED=0
 
           for sec_name in "${REQUIRED_SECRETS[@]}"; do
@@ -185,7 +221,7 @@ jobs:
           echo "✓ All required Secret Manager secrets, enabled versions, and runtime IAM bindings verified."
 
           REMOVE_LIST=()
-          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET; do
+          for var_name in PII_HASH_SALT ALLOW_EPHEMERAL_DEMO_SQLITE RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET OPERATOR_AUTH_SECRET ATTENDANT_PASSWORD; do
             if echo "$LITERAL_VARS" | grep -qx "$var_name"; then
               echo "  Found literal env var conflicting with secret transition: $var_name"
               REMOVE_LIST+=("$var_name")
@@ -228,6 +264,8 @@ jobs:
             RAZORPAY_KEY_ID=razorpay-test-key-id:latest
             RAZORPAY_KEY_SECRET=razorpay-test-key-secret:latest
             RAZORPAY_WEBHOOK_SECRET=razorpay-test-webhook-secret:latest
+            OPERATOR_AUTH_SECRET=${{ steps.env_prep.outputs.operator_auth_secret }}:latest
+            ATTENDANT_PASSWORD=${{ steps.env_prep.outputs.attendant_password_secret }}:latest
           env_vars: |
             GCP_PROJECT_ID=epark-niyantran-2026
             GCS_BUCKET_NAME=epark-vehicle-evidence-epark-niyantran-2026

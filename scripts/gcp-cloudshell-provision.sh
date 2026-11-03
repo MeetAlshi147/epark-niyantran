@@ -254,6 +254,57 @@ for sec_name in "${RAZORPAY_TEST_SECRETS[@]}"; do
   echo "    ✓ Bound roles/secretmanager.viewer on $sec_name to ${DEPLOYER_SA}."
 done
 
+# 6e. Configure Attendant Authentication Secrets (OPERATOR_AUTH_SECRET & ATTENDANT_PASSWORD)
+OP_AUTH_SEC="operator-auth-secret"
+ATT_PASS_SEC="attendant-password"
+
+echo "--> [6e] Ensuring Attendant Authentication Secrets & IAM Bindings..."
+ensure_secret_container "$OP_AUTH_SEC"
+ensure_secret_container "$ATT_PASS_SEC"
+
+# Check if active version exists for operator-auth-secret
+OP_AUTH_VERSIONS=$(gcloud secrets versions list "$OP_AUTH_SEC" --project="$TARGET_PROJECT_ID" --filter="state:ENABLED" --format="value(name)" 2>/dev/null || true)
+if [ -z "$OP_AUTH_VERSIONS" ]; then
+  echo "    Generating cryptographically strong 32-byte hex secret for $OP_AUTH_SEC..."
+  openssl rand -hex 32 | gcloud secrets versions add "$OP_AUTH_SEC" --project="$TARGET_PROJECT_ID" --data-file=- >/dev/null
+  echo "    ✓ Added active version to $OP_AUTH_SEC."
+else
+  echo "    ✓ Secret $OP_AUTH_SEC already has active enabled version."
+fi
+
+# Check if active version exists for attendant-password
+ATT_PASS_VERSIONS=$(gcloud secrets versions list "$ATT_PASS_SEC" --project="$TARGET_PROJECT_ID" --filter="state:ENABLED" --format="value(name)" 2>/dev/null || true)
+if [ -z "$ATT_PASS_VERSIONS" ]; then
+  if [ -z "${ATTENDANT_SECRET_PASSWORD:-}" ]; then
+    echo "" >&2
+    echo "=================================================================" >&2
+    echo "Enter strong password for parking attendant login ($ATT_PASS_SEC):" >&2
+    echo "(Input will be hidden):" >&2
+    read -r -s ATTENDANT_SECRET_PASSWORD
+    echo "" >&2
+  fi
+  echo -n "$ATTENDANT_SECRET_PASSWORD" | gcloud secrets versions add "$ATT_PASS_SEC" --project="$TARGET_PROJECT_ID" --data-file=- >/dev/null
+  echo "    ✓ Added active version to $ATT_PASS_SEC."
+  unset ATTENDANT_SECRET_PASSWORD
+else
+  echo "    ✓ Secret $ATT_PASS_SEC already has active enabled version."
+fi
+
+# Configure IAM access for runtime SA and deployer SA
+for sec_name in "$OP_AUTH_SEC" "$ATT_PASS_SEC"; do
+  gcloud secrets add-iam-policy-binding "$sec_name" \
+    --project="$TARGET_PROJECT_ID" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="roles/secretmanager.secretAccessor" >/dev/null
+  echo "    ✓ Bound roles/secretmanager.secretAccessor on $sec_name to ${SA_EMAIL}."
+
+  gcloud secrets add-iam-policy-binding "$sec_name" \
+    --project="$TARGET_PROJECT_ID" \
+    --member="serviceAccount:${DEPLOYER_SA}" \
+    --role="roles/secretmanager.viewer" >/dev/null
+  echo "    ✓ Bound roles/secretmanager.viewer on $sec_name to ${DEPLOYER_SA}."
+done
+
 # ==============================================================================
 # Step 7: Strict Verification & Assertions (Zero Secret Value Retrieval)
 # ==============================================================================
@@ -340,6 +391,21 @@ for rzp_sec in "${RAZORPAY_TEST_SECRETS[@]}"; do
     "gcloud secrets get-iam-policy $rzp_sec --project='$TARGET_PROJECT_ID' --format=json | jq -e '.bindings[] | select(.role==\"roles/secretmanager.viewer\") | .members[]' | grep -q 'serviceAccount:$DEPLOYER_SA'"
 done
 
+# 12. Attendant Authentication Secrets exist and have enabled versions
+for auth_sec in "$OP_AUTH_SEC" "$ATT_PASS_SEC"; do
+  assert_check \
+    "Secret '$auth_sec' exists and has active ENABLED version" \
+    "[ -n \"\$(gcloud secrets versions list $auth_sec --project='$TARGET_PROJECT_ID' --filter='state:ENABLED' --format='value(name)' --limit=1 2>/dev/null)\" ]"
+
+  assert_check \
+    "epark-run-app holds roles/secretmanager.secretAccessor on '$auth_sec'" \
+    "gcloud secrets get-iam-policy $auth_sec --project='$TARGET_PROJECT_ID' --format=json | jq -e '.bindings[] | select(.role==\"roles/secretmanager.secretAccessor\") | .members[]' | grep -q 'serviceAccount:$SA_EMAIL'"
+
+  assert_check \
+    "github-deployer holds roles/secretmanager.viewer on '$auth_sec'" \
+    "gcloud secrets get-iam-policy $auth_sec --project='$TARGET_PROJECT_ID' --format=json | jq -e '.bindings[] | select(.role==\"roles/secretmanager.viewer\") | .members[]' | grep -q 'serviceAccount:$DEPLOYER_SA'"
+done
+
 if [ "$FAILED_CHECKS" -gt 0 ]; then
   echo "" >&2
   echo "❌ PROVISIONING VERIFICATION FAILED: $FAILED_CHECKS check(s) did not pass." >&2
@@ -349,6 +415,6 @@ fi
 
 echo ""
 echo "================================================================="
-echo "🎉 ALL 10 SECURITY & IAM VERIFICATION CHECKS PASSED SUCCESSFULLY!"
+echo "🎉 ALL SECURITY & IAM VERIFICATION CHECKS PASSED SUCCESSFULLY!"
 echo "ℹ Notice: deploy.yml remains disabled; zero traffic has been cut over."
 echo "================================================================="
