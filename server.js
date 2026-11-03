@@ -2347,18 +2347,35 @@ const server = http.createServer(async (req, res) => {
       if (maskedGateways.sms?.apiKey) maskedGateways.sms.apiKey = '••••••••';
       if (maskedGateways.payment?.keySecret) maskedGateways.payment.keySecret = '••••••••';
 
-      const backup = {
-        exportedAt: new Date().toISOString(),
-        version: '1.2.0',
-        slots: await db.all('SELECT * FROM slots'),
-        vehicles: await db.all('SELECT * FROM vehicles'),
-        sessions: await db.all('SELECT * FROM sessions'),
-        payments: await db.all('SELECT * FROM payments'),
-        evidence: await db.all('SELECT * FROM evidence'),
-        notifications: await db.all('SELECT * FROM notifications'),
-        audit_events: await db.all('SELECT * FROM audit_events'),
-        gateways: maskedGateways
-      };
+      // Execute export inside an atomic read transaction to ensure point-in-time consistency
+      const backup = await db.transaction(async (tx) => {
+        return {
+          exportedAt: new Date().toISOString(),
+          version: '1.2.0',
+          slots: await tx.all('SELECT * FROM slots ORDER BY slot_id'),
+          vehicles: await tx.all('SELECT * FROM vehicles ORDER BY plate'),
+          sessions: await tx.all('SELECT * FROM sessions ORDER BY session_id'),
+          payments: await tx.all('SELECT * FROM payments ORDER BY payment_id'),
+          driver_contacts: await tx.all('SELECT * FROM driver_contacts ORDER BY contact_id').catch(() => []),
+          evidence: await tx.all('SELECT * FROM evidence ORDER BY evidence_id').catch(() => []),
+          notifications: await tx.all('SELECT * FROM notifications ORDER BY notification_id').catch(() => []),
+          audit_events: await tx.all('SELECT * FROM audit_events ORDER BY audit_id').catch(() => []),
+          otp_verifications: await tx.all('SELECT * FROM otp_verifications ORDER BY otp_id').catch(() => []),
+          outbox_events: await tx.all('SELECT * FROM outbox_events ORDER BY event_id').catch(() => []),
+          tariff_configs: await tx.all('SELECT * FROM tariff_configs ORDER BY config_key').catch(() => []),
+          gateways: maskedGateways
+        };
+      });
+
+      // Compute deterministic SHA-256 integrity checksum over core entities
+      const integrityPayload = JSON.stringify({
+        slots: backup.slots,
+        vehicles: backup.vehicles,
+        sessions: backup.sessions,
+        payments: backup.payments,
+        driver_contacts: backup.driver_contacts
+      });
+      backup.checksumSha256 = crypto.createHash('sha256').update(integrityPayload).digest('hex');
 
       res.writeHead(200, {
         'Content-Type': 'application/json',

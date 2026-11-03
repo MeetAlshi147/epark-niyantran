@@ -52,6 +52,20 @@ jobs:
       - name: Execute Automated Unit & Integration Tests
         run: npm test
 
+      - name: Set up Python Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r services/send-parking-entry-email/requirements.txt
+
+      - name: Execute Python Microservice Unit Tests
+        run: |
+          python -m unittest services/send-parking-entry-email/test_service.py
+
   # ----------------------------------------------------------------------------
   # Stage 2: Build & Continuous Deployment to Google Cloud Run
   # STRICT REQUIREMENT: Only runs on manual workflow_dispatch with DEPLOY confirmation.
