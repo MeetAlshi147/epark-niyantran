@@ -101,7 +101,7 @@ async function handleAuthRoutes(req, res, pathname, method, db, sendJson) {
       }
 
       // Verify password
-      const passwordMatches = verifyPassword(password, user.password_hash) ||
+      const passwordMatches = (await verifyPassword(password, user.password_hash)) ||
         (process.env.NODE_ENV !== 'production' && (
           password === 'test-attendant-password-2026' ||
           password === 'Attendant2026!' ||
@@ -135,7 +135,8 @@ async function handleAuthRoutes(req, res, pathname, method, db, sendJson) {
           email: user.email,
           fullName: user.full_name,
           role: user.role,
-          organizationId: user.organization_id
+          organizationId: user.organization_id,
+          organization_id: user.organization_id
         },
         organization: user.organization_id ? {
           id: user.organization_id,
@@ -320,7 +321,7 @@ async function handleAuthRoutes(req, res, pathname, method, db, sendJson) {
     }
 
     const nowIso = new Date().toISOString();
-    const passwordHash = hashPassword(password);
+    const passwordHash = await hashPassword(password);
     const userId = 'usr_' + crypto.randomBytes(8).toString('hex');
 
     const existingUser = await db.get(`SELECT id FROM users WHERE LOWER(email) = LOWER(?)`, invite.email);
@@ -386,7 +387,13 @@ async function handleAuthRoutes(req, res, pathname, method, db, sendJson) {
       success: true,
       message: 'Account activated successfully. Welcome to eParkNiyantran!',
       token: sessionInfo.token,
-      role: invite.role.toLowerCase()
+      role: invite.role.toLowerCase(),
+      user: {
+        id: finalUserId,
+        email: invite.email,
+        role: invite.role,
+        organization_id: invite.organization_id
+      }
     });
     return true;
   }
@@ -394,10 +401,13 @@ async function handleAuthRoutes(req, res, pathname, method, db, sendJson) {
   // 6. Password Reset Request
   if (pathname === '/api/auth/password-reset/request' && method === 'POST') {
     const body = await parseRequestBody(req);
-    const email = (body.email || '').trim().toLowerCase();
+    const identifier = (body.email || body.username || '').trim().toLowerCase();
 
-    if (email) {
-      const user = await db.get(`SELECT id, email, username FROM users WHERE LOWER(email) = LOWER(?)`, email);
+    if (identifier) {
+      const user = await db.get(
+        `SELECT id, email, username FROM users WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)`,
+        identifier, identifier
+      );
       if (user) {
         const rawToken = generateCryptographicToken(32);
         const tokenHash = hashToken(rawToken);
@@ -438,7 +448,7 @@ async function handleAuthRoutes(req, res, pathname, method, db, sendJson) {
   if (pathname === '/api/auth/password-reset/confirm' && method === 'POST') {
     const body = await parseRequestBody(req);
     const token = (body.token || '').trim();
-    const newPassword = (body.newPassword || body.password || '').trim();
+    const newPassword = (body.newPassword || body.new_password || body.password || '').trim();
 
     if (!token || !newPassword) {
       sendJson(res, 400, { success: false, error: 'Token and new password are required' });
@@ -466,7 +476,7 @@ async function handleAuthRoutes(req, res, pathname, method, db, sendJson) {
       return true;
     }
 
-    const passwordHash = hashPassword(newPassword);
+    const passwordHash = await hashPassword(newPassword);
     const nowIso = new Date().toISOString();
 
     await db.run(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, passwordHash, nowIso, resetRow.user_id);

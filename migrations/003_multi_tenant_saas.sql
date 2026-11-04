@@ -179,6 +179,18 @@ CREATE TABLE IF NOT EXISTS customer_onboarding_requests (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 12b. SaaS Governance & Platform Audit Logs
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id VARCHAR(60) PRIMARY KEY,
+  organization_id VARCHAR(60),
+  actor_id VARCHAR(60),
+  actor_username VARCHAR(100),
+  action VARCHAR(100) NOT NULL,
+  ip_address VARCHAR(45),
+  details_json TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 13. Add Organization & Facility Scoping to Existing Operational Tables
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS organization_id VARCHAR(60) REFERENCES organizations(id);
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS facility_id VARCHAR(60) REFERENCES facilities(id);

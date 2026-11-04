@@ -76,14 +76,14 @@ test('SETUP: Initialize server for Multi-Tenant RBAC Test Suite', async () => {
   assert.ok(serverPort > 0);
 });
 
-test('RBAC 1: Scrypt Password Hashing & Verification Engine', () => {
+test('RBAC 1: Asynchronous Scrypt Password Hashing & Verification Engine', async () => {
   const password = 'SuperSecureSecret2026!';
-  const hash = hashPassword(password);
+  const hash = await hashPassword(password);
 
   assert.ok(hash.startsWith('scrypt$'), 'Hash must use scrypt format');
-  assert.ok(verifyPassword(password, hash), 'Correct password must verify');
-  assert.strictEqual(verifyPassword('WrongPassword!', hash), false, 'Wrong password must fail');
-  assert.strictEqual(verifyPassword('', hash), false, 'Empty password must fail');
+  assert.ok(await verifyPassword(password, hash), 'Correct password must verify');
+  assert.strictEqual(await verifyPassword('WrongPassword!', hash), false, 'Wrong password must fail');
+  assert.strictEqual(await verifyPassword('', hash), false, 'Empty password must fail');
 });
 
 test('RBAC 2: Platform Super Admin Login & Me Verification', async () => {
@@ -334,7 +334,7 @@ test('RBAC 9: Password Reset & Session Revocation', async () => {
   assert.strictEqual(newLogin.statusCode, 200);
 
   // Restore original password for future test runs
-  const originalHash = hashPassword('Attendant2026!');
+  const originalHash = await hashPassword('Attendant2026!');
   await db.run('UPDATE users SET password_hash = ? WHERE username = ?', originalHash, 'OP-ATTENDANT-01');
 });
 

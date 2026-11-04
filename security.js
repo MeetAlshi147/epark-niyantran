@@ -3,7 +3,10 @@
  */
 
 const crypto = require('node:crypto');
+const util = require('node:util');
 const logger = require('./logger');
+
+const scryptAsync = util.promisify(crypto.scrypt);
 
 // Sliding window in-memory rate limiter
 const rateLimitMap = new Map();
@@ -133,9 +136,52 @@ function isAccountLocked(identifier) {
 }
 
 /**
- * Password Hashing & Verification with Node.js crypto.scrypt
+ * Password Hashing & Verification with Asynchronous Node.js crypto.scrypt
  */
-function hashPassword(password) {
+async function hashPassword(password) {
+  if (!password || typeof password !== 'string') {
+    throw new Error('Valid password string required for hashing');
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derivedKey = await scryptAsync(password, salt, 64, { N: 16384, r: 8, p: 1, maxmem: 32 * 1024 * 1024 });
+  return `scrypt$N=16384,r=8,p=1$${salt}$${derivedKey.toString('hex')}`;
+}
+
+async function verifyPassword(password, storedHash) {
+  if (!password || !storedHash || typeof storedHash !== 'string') {
+    return false;
+  }
+  const parts = storedHash.split('$');
+  if (parts.length !== 4 || parts[0] !== 'scrypt') {
+    return false;
+  }
+  const params = {};
+  for (const item of parts[1].split(',')) {
+    const [k, v] = item.split('=');
+    params[k] = parseInt(v, 10);
+  }
+  const salt = parts[2];
+  const originalDerivedKeyHex = parts[3];
+  const originalDerivedKey = Buffer.from(originalDerivedKeyHex, 'hex');
+
+  try {
+    const derivedKey = await scryptAsync(password, salt, originalDerivedKey.length, {
+      N: params.N || 16384,
+      r: params.r || 8,
+      p: params.p || 1,
+      maxmem: 32 * 1024 * 1024
+    });
+
+    if (derivedKey.length !== originalDerivedKey.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(derivedKey, originalDerivedKey);
+  } catch (_) {
+    return false;
+  }
+}
+
+function hashPasswordSync(password) {
   if (!password || typeof password !== 'string') {
     throw new Error('Valid password string required for hashing');
   }
@@ -144,7 +190,7 @@ function hashPassword(password) {
   return `scrypt$N=16384,r=8,p=1$${salt}$${derivedKey.toString('hex')}`;
 }
 
-function verifyPassword(password, storedHash) {
+function verifyPasswordSync(password, storedHash) {
   if (!password || !storedHash || typeof storedHash !== 'string') {
     return false;
   }
@@ -630,6 +676,8 @@ module.exports = {
   isAccountLocked,
   hashPassword,
   verifyPassword,
+  hashPasswordSync,
+  verifyPasswordSync,
   generateCryptographicToken,
   hashToken,
   parseCookies,
