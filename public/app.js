@@ -11,13 +11,23 @@
 const state = {
   currentRoute: 'dashboard',
   token: localStorage.getItem('epark_operator_token') || null,
-  currentOperator: localStorage.getItem('epark_operator_id') || 'OP-ATTENDANT-01',
+  currentOperator: localStorage.getItem('epark_operator_id') || null,
+  role: localStorage.getItem('epark_user_role') || 'ATTENDANT',
+  orgId: localStorage.getItem('epark_org_id') || null,
   currentUser: {
     name: localStorage.getItem('epark_operator_name') || 'Attendant',
     email: localStorage.getItem('epark_operator_email') || 'attendant@eparkniyantran.in',
-    role: localStorage.getItem('epark_operator_role') || 'Terminal Attendant',
-    gate: 'Gate 1 (Inbound)'
+    role: localStorage.getItem('epark_user_role') || 'ATTENDANT',
+    gate: 'Gate 1'
   },
+  platformKpis: {},
+  platformOrgs: [],
+  platformRequests: [],
+  platformAuditLogs: [],
+  orgDashboardData: {},
+  orgFacilities: [],
+  orgBays: [],
+  orgAttendants: [],
   slots: [],
   activeSessions: [],
   exceptions: [],
@@ -48,6 +58,16 @@ const state = {
 // Default sample vehicle evidence for fast onboarding
 const DEFAULT_CAR_SVG = "data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 240' width='400' height='240'%3E%3Crect width='400' height='240' fill='%230f172a'/%3E%3Cpath d='M80 160 L120 90 L280 90 L320 160 Z' fill='%232563eb'/%3E%3Crect x='60' y='140' width='280' height='60' rx='10' fill='%231e293b' stroke='%233b82f6' stroke-width='2'/%3E%3Crect x='130' y='165' width='140' height='30' rx='4' fill='%23ffffff' stroke='%23000' stroke-width='2'/%3E%3Ctext x='200' y='186' font-family='monospace' font-size='16' font-weight='bold' fill='%23000' text-anchor='middle'%3EMH 12 AB 1234%3C/text%3E%3Ccircle cx='100' cy='195' r='20' fill='%23334155' stroke='%2364748b' stroke-width='4'/%3E%3Ccircle cx='300' cy='195' r='20' fill='%23334155' stroke='%2364748b' stroke-width='4'/%3E%3C/svg%3E";
 
+// Helper for authorized fetch headers
+function getAuthHeaders() {
+  const token = state.token || localStorage.getItem('epark_operator_token');
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 // --- DOM Ready Initialization ---
 document.addEventListener('DOMContentLoaded', () => {
   initIcons();
@@ -65,6 +85,9 @@ document.addEventListener('DOMContentLoaded', () => {
   initProfileDropdown();
   updateUserDisplay();
   initHistoryFilters();
+
+  // Validate active auth session with backend
+  checkSessionAuth();
 
   // Load initial backend telemetry
   loadBackendTelemetry();
@@ -143,20 +166,54 @@ function navigateTo(route) {
   }
 }
 
+function navigateToRoleHome() {
+  const role = state.role || state.currentUser?.role || localStorage.getItem('epark_user_role');
+  if (role === 'PLATFORM_SUPER_ADMIN') {
+    navigateTo('platform-dashboard');
+  } else if (role === 'ORGANIZATION_ADMIN') {
+    navigateTo('org-dashboard');
+  } else {
+    navigateTo('dashboard');
+  }
+}
+
 function handleRoute() {
-  const route = window.location.hash.replace('#', '') || 'dashboard';
+  let fullHash = window.location.hash.replace('#', '') || '';
+  let [route, queryString] = fullHash.split('?');
+  route = route || 'dashboard';
+
+  // If user has not specified a route and is logged in, route to their role dashboard
+  if (!fullHash && state.token) {
+    const role = state.role || localStorage.getItem('epark_user_role');
+    if (role === 'PLATFORM_SUPER_ADMIN') route = 'platform-dashboard';
+    else if (role === 'ORGANIZATION_ADMIN') route = 'org-dashboard';
+    else route = 'dashboard';
+  }
+
   state.currentRoute = route;
 
-  // Handle Auth screens
+  // Handle Auth screens (Login, Register / Onboarding, Accept Invite)
   const authContainer = document.getElementById('authContainer');
   const appContainer = document.getElementById('appContainer');
 
-  if (route === 'login' || route === 'register') {
+  if (route === 'login' || route === 'register' || route === 'accept-invite') {
     if (authContainer) authContainer.classList.remove('hidden');
     if (appContainer) appContainer.classList.add('hidden');
     
     document.getElementById('view-login')?.classList.toggle('hidden', route !== 'login');
     document.getElementById('view-register')?.classList.toggle('hidden', route !== 'register');
+    document.getElementById('view-accept-invite')?.classList.toggle('hidden', route !== 'accept-invite');
+
+    // If query string has invite token, fill it
+    if (route === 'accept-invite') {
+      const urlParams = new URLSearchParams(queryString || window.location.search);
+      const inviteToken = urlParams.get('token') || urlParams.get('invite_token');
+      if (inviteToken) {
+        const tokenInput = document.getElementById('inviteTokenInput');
+        if (tokenInput) tokenInput.value = inviteToken;
+      }
+    }
+
     initIcons();
     return;
   }
@@ -179,12 +236,19 @@ function handleRoute() {
   const breadcrumb = document.getElementById('pageTitleBreadcrumb');
   if (breadcrumb) {
     const titles = {
+      'platform-dashboard': 'Platform Fleet Overview',
+      'platform-requests': 'Customer Onboarding Enquiries',
+      'platform-plans': 'Platform Subscription Plans',
+      'platform-audit': 'Platform Audit Trail',
+      'org-dashboard': 'Organization Dashboard',
+      'org-facilities': 'Facilities & Bays Management',
+      'org-attendants': 'Staff & Attendants Management',
       dashboard: 'Dashboard',
       entry: 'Vehicle Entry Registration',
       exit: 'Vehicle Exit & Billing',
       grid: 'Live Parking Grid',
       sessions: 'Active Parking Sessions',
-      history: 'Session History',
+      history: 'Parking Session History',
       reports: 'Reports & Revenue Analytics',
       exceptions: 'Exceptions & Bans Queue',
       settings: 'System Settings'
@@ -197,11 +261,25 @@ function handleRoute() {
     panel.classList.add('hidden');
   });
 
-  const activePanel = document.getElementById(`view-${route}`);
-  if (activePanel) {
-    activePanel.classList.remove('hidden');
+  if (route.startsWith('platform-')) {
+    const platPanel = document.getElementById('view-platform-dashboard');
+    if (platPanel) platPanel.classList.remove('hidden');
+    const subTab = route.replace('platform-', '') || 'orgs';
+    switchPlatTab(subTab === 'dashboard' ? 'orgs' : subTab);
+    loadPlatformDashboard();
+  } else if (route.startsWith('org-')) {
+    const orgPanel = document.getElementById('view-org-dashboard');
+    if (orgPanel) orgPanel.classList.remove('hidden');
+    const subTab = route.replace('org-', '') || 'facilities';
+    switchOrgTab(subTab === 'dashboard' ? 'facilities' : subTab);
+    loadOrgDashboard();
   } else {
-    document.getElementById('view-dashboard')?.classList.remove('hidden');
+    const activePanel = document.getElementById(`view-${route}`);
+    if (activePanel) {
+      activePanel.classList.remove('hidden');
+    } else {
+      document.getElementById('view-dashboard')?.classList.remove('hidden');
+    }
   }
 
   // Auto-populate & synchronize exit terminal on navigation
@@ -287,12 +365,44 @@ function initExitSearch() {
   exitSearch.addEventListener('input', (e) => {
     const q = e.target.value.trim().toUpperCase();
     filterExitSessionSelect(q);
+
+    if (q) {
+      const cleanQ = q.replace(/[^A-Z0-9]/g, '');
+      const filtered = state.activeSessions.filter(s => {
+        const cleanPlate = (s.vehicle_plate || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const slot = (s.slot_id || '').toUpperCase();
+        const ses = (s.session_id || '').toUpperCase();
+        return cleanPlate.includes(cleanQ) || slot.includes(q) || ses.includes(q);
+      });
+
+      // Auto-select if exact plate match or single match
+      if (filtered.length === 1) {
+        handleExitSessionSelect(filtered[0].session_id);
+      }
+    }
   });
 
   exitSearch.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       exitSearch.value = '';
       filterExitSessionSelect('');
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const q = exitSearch.value.trim().toUpperCase();
+      const cleanQ = q.replace(/[^A-Z0-9]/g, '');
+      const filtered = q
+        ? state.activeSessions.filter(s => {
+            const cleanPlate = (s.vehicle_plate || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+            const slot = (s.slot_id || '').toUpperCase();
+            const ses = (s.session_id || '').toUpperCase();
+            return cleanPlate.includes(cleanQ) || slot.includes(q) || ses.includes(q);
+          })
+        : state.activeSessions;
+
+      if (filtered.length > 0) {
+        handleExitSessionSelect(filtered[0].session_id);
+        showToast('Vehicle Selected', `Loaded checkout for ${filtered[0].vehicle_plate}`, 'info');
+      }
     }
   });
 }
@@ -302,13 +412,15 @@ function filterExitSessionSelect(q) {
   if (!select) return;
 
   const currentVal = state.exitWizard.selectedSessionId || select.value;
+  const cleanQ = q ? q.replace(/[^A-Z0-9]/g, '') : '';
 
   const filtered = q
-    ? state.activeSessions.filter(s =>
-        s.vehicle_plate.toUpperCase().includes(q) ||
-        (s.slot_id || '').toUpperCase().includes(q) ||
-        (s.session_id || '').toUpperCase().includes(q)
-      )
+    ? state.activeSessions.filter(s => {
+        const cleanPlate = (s.vehicle_plate || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const slot = (s.slot_id || '').toUpperCase();
+        const ses = (s.session_id || '').toUpperCase();
+        return cleanPlate.includes(cleanQ) || slot.includes(q) || ses.includes(q);
+      })
     : state.activeSessions;
 
   select.innerHTML = '<option value="">-- Choose Active Session --</option>' +
@@ -1614,18 +1726,51 @@ function closeEntryReceiptModal() {
 
 // --- Notification System ---
 
-// In-memory store for client-side notifications
+// In-memory store for client-side notifications (seeded with reference live alerts)
 const notifStore = {
-  items: [],      // { id, type, title, body, time, read }
-  nextId: 1
+  items: [
+    {
+      id: 1,
+      type: 'entry',
+      title: 'New vehicle entry',
+      body: 'MH 02 AB 1234 registered successfully. Bay A-04 assigned.',
+      time: new Date(Date.now() - 30 * 1000),
+      read: false
+    },
+    {
+      id: 2,
+      type: 'payment',
+      title: 'Payment received',
+      body: '₹120 received for parking session P-1024.',
+      time: new Date(Date.now() - 5 * 60 * 1000),
+      read: false
+    },
+    {
+      id: 3,
+      type: 'overdue',
+      title: 'Parking duration exceeded',
+      body: 'Vehicle MH 12 CD 4567 has exceeded its expected parking duration.',
+      time: new Date(Date.now() - 12 * 60 * 1000),
+      read: false
+    },
+    {
+      id: 4,
+      type: 'alert',
+      title: 'Vehicle verification failed',
+      body: 'OCR and registration details do not match. Manual verification required.',
+      time: new Date(Date.now() - 20 * 60 * 1000),
+      read: false
+    }
+  ],
+  nextId: 5
 };
 
 const NOTIF_ICONS = {
-  entry:   { icon: 'car',           badge: 'bg-emerald-500', label: 'Entry' },
-  payment: { icon: 'credit-card',   badge: 'bg-blue-500',    label: 'Payment' },
-  overdue: { icon: 'clock',         badge: 'bg-amber-500',   label: 'Overdue' },
-  alert:   { icon: 'shield-alert',  badge: 'bg-rose-500',    label: 'Alert' },
-  exit:    { icon: 'log-out',       badge: 'bg-purple-500',  label: 'Exit' },
+  entry:   { icon: 'car',           badge: 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30', label: 'Entry', dot: 'bg-emerald-500' },
+  payment: { icon: 'credit-card',   badge: 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30', label: 'Payment', dot: 'bg-emerald-500' },
+  overdue: { icon: 'clock',         badge: 'bg-amber-500/20 text-amber-400 border border-amber-500/30',     label: 'Overdue', dot: 'bg-amber-500' },
+  alert:   { icon: 'shield-alert',  badge: 'bg-rose-500/20 text-rose-400 border border-rose-500/30',         label: 'Alert', dot: 'bg-rose-500' },
+  exit:    { icon: 'log-out',       badge: 'bg-purple-500/20 text-purple-400 border border-purple-500/30',   label: 'Exit', dot: 'bg-purple-500' },
 };
 
 function pushNotification(type, title, body) {
@@ -1652,7 +1797,7 @@ function renderNotificationPanel() {
   const unread = notifStore.items.filter(n => !n.read).length;
 
   if (badge) {
-    badge.textContent = unread;
+    badge.textContent = `${unread} Unread`;
     badge.classList.toggle('hidden', unread === 0);
   }
   if (dot) {
@@ -1668,17 +1813,17 @@ function renderNotificationPanel() {
     const cfg = NOTIF_ICONS[n.type] || NOTIF_ICONS.alert;
     const timeAgo = formatTimeAgo(n.time);
     return `
-      <div class="px-4 py-3 flex items-start gap-3 ${n.read ? 'opacity-60' : ''} hover:bg-[var(--bg-surface-elevated)] transition cursor-default">
-        <div class="mt-0.5 w-7 h-7 rounded-full ${cfg.badge}/20 flex items-center justify-center flex-shrink-0">
-          <i data-lucide="${cfg.icon}" class="w-3.5 h-3.5 ${cfg.badge.replace('bg-', 'text-')}"></i>
+      <div onclick="markNotifRead(${n.id})" class="px-4 py-3 flex items-start gap-3 ${n.read ? 'opacity-50' : 'bg-slate-900/30'} hover:bg-[var(--bg-surface-elevated)] transition cursor-pointer">
+        <div class="mt-0.5 w-7 h-7 rounded-full bg-slate-800/80 flex items-center justify-center flex-shrink-0">
+          <i data-lucide="${cfg.icon}" class="w-3.5 h-3.5 ${cfg.badge.includes('emerald') ? 'text-emerald-400' : cfg.badge.includes('amber') ? 'text-amber-400' : cfg.badge.includes('rose') ? 'text-rose-400' : 'text-blue-400'}"></i>
         </div>
         <div class="flex-1 min-w-0">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-semibold text-[var(--text-primary)] truncate">${escapeHtml(n.title)}</span>
-            <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${cfg.badge} text-white flex-shrink-0">${cfg.label}</span>
+            <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full ${cfg.badge} flex-shrink-0">${cfg.label}</span>
           </div>
           <p class="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-snug">${escapeHtml(n.body)}</p>
-          <span class="text-[10px] text-[var(--text-muted)]">${timeAgo}</span>
+          <span class="text-[10px] text-[var(--text-muted)] mt-1 block">${timeAgo}</span>
         </div>
       </div>
     `;
@@ -1687,14 +1832,23 @@ function renderNotificationPanel() {
   initIcons();
 }
 
+function markNotifRead(id) {
+  const item = notifStore.items.find(n => n.id === id);
+  if (item) {
+    item.read = true;
+    renderNotificationPanel();
+  }
+}
+
 function formatTimeAgo(date) {
   const secs = Math.floor((Date.now() - date) / 1000);
   if (secs < 10) return 'Just now';
   if (secs < 60) return `${secs}s ago`;
   const mins = Math.floor(secs / 60);
-  if (mins < 60) return `${mins}m ago`;
+  if (mins < 60) return `${mins} minutes ago`;
   const hrs = Math.floor(mins / 60);
-  return `${hrs}h ago`;
+  if (hrs < 24) return `${hrs} hours ago`;
+  return `${Math.floor(hrs / 24)} days ago`;
 }
 
 function escapeHtml(s) {
@@ -1716,13 +1870,17 @@ function initNotifications() {
   const panel = document.getElementById('notificationPanel');
   if (!btn || !panel) return;
 
+  // Initial render so badges and counter are immediately accurate
+  renderNotificationPanel();
+
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
-    const isOpen = !panel.classList.contains('hidden');
-    panel.classList.toggle('hidden', isOpen);
-    if (!isOpen) {
-      // Mark all read when opening
-      markAllNotifsRead();
+    const isHidden = panel.classList.contains('hidden');
+    if (isHidden) {
+      renderNotificationPanel();
+      panel.classList.remove('hidden');
+    } else {
+      panel.classList.add('hidden');
     }
   });
 
@@ -2263,24 +2421,107 @@ function getUserInitials(name) {
   return name.slice(0, 2).toUpperCase();
 }
 
+function renderNavigationForRole(role) {
+  const platSec = document.querySelector('.nav-section-platform');
+  const orgSec = document.querySelector('.nav-section-org');
+  const attSec = document.querySelector('.nav-section-attendant');
+  const sharedSec = document.querySelector('.nav-section-shared');
+  const mgmtSec = document.querySelector('.nav-section-management');
+
+  if (role === 'PLATFORM_SUPER_ADMIN') {
+    if (platSec) platSec.classList.remove('hidden');
+    if (orgSec) orgSec.classList.add('hidden');
+    if (attSec) attSec.classList.add('hidden');
+    if (sharedSec) sharedSec.classList.remove('hidden');
+    if (mgmtSec) mgmtSec.classList.remove('hidden');
+  } else if (role === 'ORGANIZATION_ADMIN') {
+    if (platSec) platSec.classList.add('hidden');
+    if (orgSec) orgSec.classList.remove('hidden');
+    if (attSec) attSec.classList.remove('hidden');
+    if (sharedSec) sharedSec.classList.remove('hidden');
+    if (mgmtSec) mgmtSec.classList.remove('hidden');
+  } else {
+    // ATTENDANT
+    if (platSec) platSec.classList.add('hidden');
+    if (orgSec) orgSec.classList.add('hidden');
+    if (attSec) attSec.classList.remove('hidden');
+    if (sharedSec) sharedSec.classList.remove('hidden');
+    if (mgmtSec) mgmtSec.classList.remove('hidden');
+  }
+  initIcons();
+}
+
+async function checkSessionAuth() {
+  const token = state.token || localStorage.getItem('epark_operator_token');
+  if (!token) return;
+
+  try {
+    const res = await fetch('/api/auth/me', {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.success && data.user) {
+        state.currentUser = {
+          name: data.user.full_name || data.user.username,
+          email: data.user.email || '',
+          role: data.user.role,
+          operatorId: data.user.username,
+          organization_id: data.user.organization_id || null
+        };
+        state.role = data.user.role;
+        state.currentOperator = data.user.username;
+        state.orgId = data.user.organization_id || null;
+
+        localStorage.setItem('epark_operator_id', data.user.username);
+        localStorage.setItem('epark_operator_name', state.currentUser.name);
+        localStorage.setItem('epark_operator_email', state.currentUser.email);
+        localStorage.setItem('epark_user_role', data.user.role);
+        if (data.user.organization_id) {
+          localStorage.setItem('epark_org_id', data.user.organization_id);
+        }
+
+        updateUserDisplay();
+        renderNavigationForRole(data.user.role);
+      }
+    } else if (res.status === 401 || res.status === 403) {
+      handleLogout();
+    }
+  } catch (_) {
+    // Fall back to stored state if offline
+    renderNavigationForRole(state.role);
+  }
+}
+
 function updateUserDisplay() {
-  const operatorId = state.currentOperator || localStorage.getItem('epark_operator_id') || 'OP-ATTENDANT-01';
+  const rawRole = state.role || localStorage.getItem('epark_user_role') || 'ATTENDANT';
+  const operatorId = state.currentOperator || localStorage.getItem('epark_operator_id') || 'Attendant';
   const storedName = localStorage.getItem('epark_operator_name');
   const storedEmail = localStorage.getItem('epark_operator_email');
-  const roleName = localStorage.getItem('epark_operator_role') || (operatorId.toLowerCase().includes('admin') ? 'Administrator' : 'Terminal Attendant');
 
-  const displayName = formatUserDisplayName(operatorId, storedName);
+  let roleTitle = 'Terminal Attendant';
+  let gateText = 'Gate 1 • Active';
+
+  if (rawRole === 'PLATFORM_SUPER_ADMIN') {
+    roleTitle = 'Platform Super Admin';
+    gateText = 'Fleet Master • Active';
+  } else if (rawRole === 'ORGANIZATION_ADMIN') {
+    roleTitle = 'Organization Admin';
+    gateText = 'Facility Admin • Active';
+  }
+
+  const displayName = storedName && storedName.trim() ? storedName.trim() : formatUserDisplayName(operatorId);
   const displayEmail = storedEmail || (operatorId.includes('@') ? operatorId : `${operatorId.toLowerCase()}@eparkniyantran.in`);
   const initials = getUserInitials(displayName);
 
   state.currentUser = {
     name: displayName,
     email: displayEmail,
-    role: roleName,
+    role: rawRole,
+    roleTitle: roleTitle,
     operatorId: operatorId,
-    gate: 'Gate 1 (Inbound)'
+    gate: gateText
   };
-  state.currentOperator = operatorId;
 
   // 1. Top Bar Header
   const topInitials = document.getElementById('topNavAvatarInitials');
@@ -2288,7 +2529,7 @@ function updateUserDisplay() {
   const topRole = document.getElementById('topNavUserRole');
   if (topInitials) topInitials.textContent = initials;
   if (topName) topName.textContent = displayName;
-  if (topRole) topRole.textContent = roleName;
+  if (topRole) topRole.textContent = roleTitle;
 
   // 2. Profile Dropdown
   const dropName = document.getElementById('profileDropdownName');
@@ -2296,13 +2537,15 @@ function updateUserDisplay() {
   const dropRoleBadge = document.getElementById('profileDropdownRoleBadge');
   if (dropName) dropName.textContent = displayName;
   if (dropSub) dropSub.textContent = displayEmail;
-  if (dropRoleBadge) dropRoleBadge.textContent = `${roleName} Role`;
+  if (dropRoleBadge) dropRoleBadge.textContent = roleTitle;
 
   // 3. Sidebar Footer
   const sideInitials = document.getElementById('sidebarAvatarInitials');
   const sideName = document.getElementById('sidebarUserName');
+  const sideGate = document.getElementById('sidebarUserGate');
   if (sideInitials) sideInitials.textContent = initials;
   if (sideName) sideName.textContent = displayName;
+  if (sideGate) sideGate.textContent = gateText;
 
   // 4. Profile Modal
   const modalInitials = document.getElementById('profileModalAvatarInitials');
@@ -2310,11 +2553,13 @@ function updateUserDisplay() {
   const modalEmail = document.getElementById('profileModalEmail');
   const modalOpId = document.getElementById('profileModalOperatorId');
   const modalRole = document.getElementById('profileModalRoleText');
+  const modalBadge = document.getElementById('profileModalRoleBadge');
   if (modalInitials) modalInitials.textContent = initials;
   if (modalName) modalName.textContent = displayName;
   if (modalEmail) modalEmail.textContent = displayEmail;
   if (modalOpId) modalOpId.textContent = operatorId;
-  if (modalRole) modalRole.textContent = roleName;
+  if (modalRole) modalRole.textContent = roleTitle;
+  if (modalBadge) modalBadge.textContent = roleTitle;
 
   // 5. Settings input
   const settingsOpId = document.getElementById('settingsOperatorId');
@@ -2344,26 +2589,35 @@ async function handleLoginSubmit() {
     if (res.ok && data.success) {
       state.token = data.token;
       state.currentOperator = data.operator_id;
+      const u = data.user || {};
+      state.role = u.role || data.role;
+      state.orgId = u.organization_id || null;
+
       localStorage.setItem('epark_operator_token', data.token);
-      localStorage.setItem('epark_operator_id', data.operator_id);
-
-      const roleName = data.role === 'admin' ? 'Administrator' : 'Terminal Attendant';
-      localStorage.setItem('epark_operator_role', roleName);
-
-      // Save user-provided display name if username contains name format
-      if (user.includes(' ') || user.includes('@')) {
-        localStorage.setItem('epark_operator_name', formatUserDisplayName(user));
+      localStorage.setItem('epark_operator_id', u.username || data.operator_id);
+      localStorage.setItem('epark_operator_name', u.full_name || u.username || data.operator_id);
+      localStorage.setItem('epark_operator_email', u.email || '');
+      localStorage.setItem('epark_user_role', state.role);
+      if (state.orgId) {
+        localStorage.setItem('epark_org_id', state.orgId);
       } else {
-        localStorage.removeItem('epark_operator_name');
+        localStorage.removeItem('epark_org_id');
       }
-      localStorage.removeItem('epark_operator_email');
 
       updateUserDisplay();
+      renderNavigationForRole(state.role);
 
-      showToast('Authenticated', `Signed in as ${state.currentUser.name} (${roleName})`, 'success');
-      navigateTo('dashboard');
+      showToast('Authenticated', `Signed in as ${state.currentUser.name} (${state.currentUser.roleTitle})`, 'success');
+
+      if (state.role === 'PLATFORM_SUPER_ADMIN') {
+        navigateTo('platform-dashboard');
+      } else if (state.role === 'ORGANIZATION_ADMIN') {
+        navigateTo('org-dashboard');
+      } else {
+        navigateTo('dashboard');
+      }
     } else {
-      showToast('Login Failed', data.error || 'Invalid attendant credentials', 'error');
+      showToast('Login Failed', data.error || 'Invalid account credentials', 'error');
     }
   } catch (err) {
     showToast('Login Error', err.message, 'error');
@@ -2371,31 +2625,23 @@ async function handleLoginSubmit() {
 }
 
 function handleRegisterSubmit() {
-  const name = document.getElementById('regFullName')?.value.trim();
-  const email = document.getElementById('regEmail')?.value.trim();
-  const username = document.getElementById('regUsername')?.value.trim();
-  const opId = username || (name ? `OP-${name.toUpperCase().replace(/\s+/g, '-')}` : `OP-${Date.now().toString().slice(-4)}`);
-
-  state.currentOperator = opId;
-  localStorage.setItem('epark_operator_id', opId);
-  if (name) localStorage.setItem('epark_operator_name', name);
-  if (email) localStorage.setItem('epark_operator_email', email);
-  localStorage.setItem('epark_operator_role', 'Terminal Attendant');
-
-  updateUserDisplay();
-  showToast('Account Created', `Attendant ${name || opId} registered successfully`, 'success');
-  navigateTo('dashboard');
+  handleOnboardingSubmit();
 }
 
 function handleLogout() {
   state.token = null;
   state.currentOperator = null;
+  state.role = 'ATTENDANT';
+  state.orgId = null;
   localStorage.removeItem('epark_operator_token');
   localStorage.removeItem('epark_operator_id');
   localStorage.removeItem('epark_operator_name');
   localStorage.removeItem('epark_operator_email');
   localStorage.removeItem('epark_operator_role');
+  localStorage.removeItem('epark_user_role');
+  localStorage.removeItem('epark_org_id');
   updateUserDisplay();
+  renderNavigationForRole('ATTENDANT');
   showToast('Logged Out', 'Session terminated safely', 'info');
   navigateTo('login');
 }
@@ -2454,4 +2700,907 @@ function showToast(title, message, type = 'info') {
     toast.classList.remove('show');
     setTimeout(() => toast.remove(), 250);
   }, 4000);
+}
+
+// ==============================================================================
+// MULTI-TENANT SAAS CONTROLLER: PLATFORM SUPER ADMIN & ORGANIZATION ADMIN
+// ==============================================================================
+
+// --- Tab Switching Handlers ---
+function switchPlatTab(tab) {
+  const tabs = ['orgs', 'requests', 'plans', 'audit'];
+  tabs.forEach(t => {
+    const btn = document.getElementById(`platTabBtn${t.charAt(0).toUpperCase() + t.slice(1)}`);
+    const panel = document.getElementById(`platPanel${t.charAt(0).toUpperCase() + t.slice(1)}`);
+    if (btn && panel) {
+      if (t === tab) {
+        btn.className = 'px-3.5 py-1.5 rounded-lg bg-blue-600 text-white transition flex items-center space-x-1.5 font-semibold text-xs';
+        panel.classList.remove('hidden');
+      } else {
+        btn.className = 'px-3.5 py-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition flex items-center space-x-1.5 font-semibold text-xs';
+        panel.classList.add('hidden');
+      }
+    }
+  });
+  initIcons();
+}
+
+function switchOrgTab(tab) {
+  const tabs = ['facilities', 'bays', 'attendants'];
+  tabs.forEach(t => {
+    const btn = document.getElementById(`orgTabBtn${t.charAt(0).toUpperCase() + t.slice(1)}`);
+    const panel = document.getElementById(`orgPanel${t.charAt(0).toUpperCase() + t.slice(1)}`);
+    if (btn && panel) {
+      if (t === tab) {
+        btn.className = 'px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white transition flex items-center space-x-1.5 font-semibold text-xs';
+        panel.classList.remove('hidden');
+      } else {
+        btn.className = 'px-3.5 py-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition flex items-center space-x-1.5 font-semibold text-xs';
+        panel.classList.add('hidden');
+      }
+    }
+  });
+  initIcons();
+}
+
+// --- Platform Super Admin API Loaders ---
+async function loadPlatformDashboard() {
+  if (state.role !== 'PLATFORM_SUPER_ADMIN') return;
+
+  try {
+    const [kpisRes, orgsRes, reqsRes, auditRes] = await Promise.all([
+      fetch('/api/platform/kpis', { headers: getAuthHeaders() }),
+      fetch('/api/platform/organizations', { headers: getAuthHeaders() }),
+      fetch('/api/platform/requests', { headers: getAuthHeaders() }),
+      fetch('/api/platform/audit-logs', { headers: getAuthHeaders() })
+    ]);
+
+    if (kpisRes.ok) {
+      const data = await kpisRes.json();
+      if (data.success && data.kpis) {
+        state.platformKpis = data.kpis;
+        document.getElementById('platMetricTotalOrgs').textContent = data.kpis.totalOrganizations || 0;
+        document.getElementById('platMetricActiveOrgsBadge').textContent = `${data.kpis.activeOrganizations || 0} Active`;
+        document.getElementById('platMetricTotalFacilities').textContent = data.kpis.totalFacilities || 0;
+        document.getElementById('platMetricTotalBays').textContent = data.kpis.totalParkingBays || 0;
+        document.getElementById('platMetricOccupiedBays').textContent = data.kpis.occupiedBays || 0;
+        document.getElementById('platMetricAttendants').textContent = data.kpis.totalAttendants || 0;
+        document.getElementById('platMetricActiveSubscriptions').textContent = data.kpis.activeSubscriptions || 0;
+      }
+    }
+
+    if (orgsRes.ok) {
+      const data = await orgsRes.json();
+      if (data.success && Array.isArray(data.organizations)) {
+        state.platformOrgs = data.organizations;
+        renderPlatformOrgsTable(data.organizations);
+      }
+    }
+
+    if (reqsRes.ok) {
+      const data = await reqsRes.json();
+      if (data.success && Array.isArray(data.requests)) {
+        state.platformRequests = data.requests;
+        renderPlatformRequestsTable(data.requests);
+      }
+    }
+
+    if (auditRes.ok) {
+      const data = await auditRes.json();
+      if (data.success && Array.isArray(data.audit_logs)) {
+        state.platformAuditLogs = data.audit_logs;
+        renderPlatformAuditTable(data.audit_logs);
+      }
+    }
+
+    initIcons();
+  } catch (err) {
+    showToast('Platform Sync Warning', err.message, 'warning');
+  }
+}
+
+function renderPlatformOrgsTable(orgs) {
+  const tbody = document.getElementById('platOrgsTbody');
+  if (!tbody) return;
+
+  if (orgs.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" class="py-6 text-center text-slate-500">No organizations found.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = orgs.map(org => {
+    const isActive = org.status === 'ACTIVE';
+    const statusBadge = isActive
+      ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">ACTIVE</span>`
+      : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 text-rose-400 border border-rose-500/20">SUSPENDED</span>`;
+
+    const actionBtn = isActive
+      ? `<button onclick="handleToggleOrgStatus('${org.id}', 'SUSPENDED')" class="btn-secondary text-[10px] py-1 px-2 text-rose-400 hover:bg-rose-500/10">Suspend</button>`
+      : `<button onclick="handleToggleOrgStatus('${org.id}', 'ACTIVE')" class="btn-secondary text-[10px] py-1 px-2 text-emerald-400 hover:bg-emerald-500/10">Reactivate</button>`;
+
+    return `
+      <tr class="hover:bg-[var(--bg-surface-hover)] transition">
+        <td class="py-2.5 px-3 font-bold text-[var(--text-primary)]">${escapeHtml(org.name)}</td>
+        <td class="py-2.5 px-3 font-mono text-slate-400">${escapeHtml(org.slug)}</td>
+        <td class="py-2.5 px-3 text-[var(--text-secondary)]">${escapeHtml(org.business_type || 'Commercial')}</td>
+        <td class="py-2.5 px-3 uppercase font-mono text-[11px] text-blue-400">${escapeHtml(org.subscription_plan || 'growth')}</td>
+        <td class="py-2.5 px-3 font-mono">${org.facilities_count || 1}</td>
+        <td class="py-2.5 px-3 font-mono">${org.bays_count || 0}</td>
+        <td class="py-2.5 px-3">${statusBadge}</td>
+        <td class="py-2.5 px-3 text-right space-x-1">${actionBtn}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function filterPlatOrgsTable() {
+  const q = document.getElementById('platOrgSearchInput')?.value.trim().toLowerCase();
+  if (!q) {
+    renderPlatformOrgsTable(state.platformOrgs || []);
+    return;
+  }
+  const filtered = (state.platformOrgs || []).filter(o =>
+    (o.name || '').toLowerCase().includes(q) ||
+    (o.slug || '').toLowerCase().includes(q)
+  );
+  renderPlatformOrgsTable(filtered);
+}
+
+async function handleToggleOrgStatus(orgId, newStatus) {
+  const confirmMsg = newStatus === 'SUSPENDED'
+    ? 'Are you sure you want to suspend this organization? Its attendants and admins will be blocked from operational APIs.'
+    : 'Reactivate this organization and restore full attendant and billing operations?';
+
+  if (!confirm(confirmMsg)) return;
+
+  try {
+    const res = await fetch(`/api/platform/organizations/${orgId}/status`, {
+      method: 'PATCH',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ status: newStatus })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showToast('Status Updated', `Organization is now ${newStatus}`, 'success');
+      loadPlatformDashboard();
+    } else {
+      showToast('Update Failed', data.error || 'Failed to update status', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+function renderPlatformRequestsTable(requests) {
+  const tbody = document.getElementById('platRequestsTbody');
+  const countBadge = document.getElementById('platRequestsCountBadge');
+  const sidebarBadge = document.getElementById('sidebarRequestsBadge');
+  if (!tbody) return;
+
+  const pending = requests.filter(r => r.status === 'PENDING');
+  if (countBadge) countBadge.textContent = pending.length;
+  if (sidebarBadge) {
+    sidebarBadge.textContent = pending.length;
+    sidebarBadge.classList.toggle('hidden', pending.length === 0);
+  }
+
+  if (requests.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" class="py-6 text-center text-slate-500">No onboarding enquiries found.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = requests.map(req => {
+    let reqs = {};
+    try { reqs = JSON.parse(req.requirements_json || '{}'); } catch (_) {}
+    const isPending = req.status === 'PENDING';
+
+    const actions = isPending ? `
+      <div class="flex items-center justify-end space-x-1">
+        <button onclick="handleApproveRequest('${req.id}')" class="btn-primary text-[10px] py-1 px-2.5">Approve</button>
+        <button onclick="handleRejectRequest('${req.id}')" class="btn-secondary text-[10px] py-1 px-2 text-rose-400">Reject</button>
+      </div>
+    ` : `<span class="text-[10px] font-mono text-slate-500">${escapeHtml(req.status)}</span>`;
+
+    return `
+      <tr class="hover:bg-[var(--bg-surface-hover)] transition">
+        <td class="py-2.5 px-3 font-bold text-[var(--text-primary)]">${escapeHtml(req.business_name)}</td>
+        <td class="py-2.5 px-3 text-[var(--text-secondary)]">${escapeHtml(req.owner_name)}</td>
+        <td class="py-2.5 px-3 font-mono text-[11px]">
+          <div>${escapeHtml(req.contact_email || req.email || '')}</div>
+          <div class="text-slate-400">${escapeHtml(req.phone || '')}</div>
+        </td>
+        <td class="py-2.5 px-3 font-mono text-slate-300">
+          ${reqs.bays_4w || 20} 4W • ${reqs.bays_2w || 15} 2W • ${reqs.facilities_count || 1} Fac
+        </td>
+        <td class="py-2.5 px-3 font-mono text-blue-400 uppercase">${escapeHtml(req.plan || 'growth')}</td>
+        <td class="py-2.5 px-3">
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isPending ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20' : 'bg-slate-800 text-slate-400'}">${req.status}</span>
+        </td>
+        <td class="py-2.5 px-3 text-right">${actions}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function handleApproveRequest(reqId) {
+  if (!confirm('Approve this customer onboarding request and provision facilities, bays, and single-use administrator invitation?')) return;
+
+  try {
+    const res = await fetch(`/api/platform/requests/${reqId}/approve`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({})
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showToast('Enquiry Approved', 'Customer organization provisioned successfully', 'success');
+      if (data.invite_url) {
+        showInviteResultModal(data.invite_url);
+      }
+      loadPlatformDashboard();
+    } else {
+      showToast('Approval Failed', data.error || 'Failed to approve onboarding enquiry', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+async function handleRejectRequest(reqId) {
+  const reason = prompt('Enter rejection reason (optional):', 'Requirements outside operational scope');
+  if (reason === null) return;
+
+  try {
+    const res = await fetch(`/api/platform/requests/${reqId}/reject`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ reason })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showToast('Enquiry Rejected', 'Request marked as rejected', 'info');
+      loadPlatformDashboard();
+    } else {
+      showToast('Rejection Failed', data.error || 'Failed to reject enquiry', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+function renderPlatformAuditTable(logs) {
+  const tbody = document.getElementById('platAuditTbody');
+  if (!tbody) return;
+
+  if (logs.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-slate-500">No audit logs recorded yet.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = logs.map(l => `
+    <tr class="hover:bg-[var(--bg-surface-hover)] transition text-[11px]">
+      <td class="py-2 px-3 font-mono text-slate-400">${new Date(l.created_at).toLocaleString()}</td>
+      <td class="py-2 px-3 font-semibold text-[var(--text-primary)]">${escapeHtml(l.actor_username || l.actor_id || 'SYSTEM')}</td>
+      <td class="py-2 px-3 font-mono text-slate-400">${escapeHtml(l.organization_id || 'PLATFORM')}</td>
+      <td class="py-2 px-3 font-mono font-bold text-blue-400">${escapeHtml(l.action)}</td>
+      <td class="py-2 px-3 font-mono text-slate-500">${escapeHtml(l.ip_address || '127.0.0.1')}</td>
+      <td class="py-2 px-3 font-mono text-slate-400 truncate max-w-xs">${escapeHtml(l.details_json || '{}')}</td>
+    </tr>
+  `).join('');
+}
+
+async function handleCreateOrgSubmit() {
+  const name = document.getElementById('newOrgName')?.value.trim();
+  const slug = document.getElementById('newOrgSlug')?.value.trim();
+  const type = document.getElementById('newOrgType')?.value;
+  const plan = document.getElementById('newOrgPlan')?.value;
+  const email = document.getElementById('newOrgEmail')?.value.trim();
+  const phone = document.getElementById('newOrgPhone')?.value.trim();
+  const address = document.getElementById('newOrgAddress')?.value.trim();
+
+  if (!name || !slug || !email) {
+    showToast('Missing Fields', 'Name, slug and email are required', 'warning');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/platform/organizations', {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({
+        name,
+        slug,
+        business_type: type,
+        subscription_plan: plan,
+        admin_email: email,
+        phone,
+        address
+      })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      closeCreateOrgModal();
+      showToast('Organization Created', `Provisioned ${name}`, 'success');
+      if (data.invite_url) {
+        showInviteResultModal(data.invite_url);
+      }
+      loadPlatformDashboard();
+    } else {
+      showToast('Creation Failed', data.error || 'Failed to create organization', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+// --- Organization Admin API Loaders ---
+async function loadOrgDashboard() {
+  if (state.role !== 'ORGANIZATION_ADMIN' && state.role !== 'PLATFORM_SUPER_ADMIN') return;
+
+  try {
+    const [dashRes, facRes, baysRes, attRes] = await Promise.all([
+      fetch('/api/org/dashboard', { headers: getAuthHeaders() }),
+      fetch('/api/org/facilities', { headers: getAuthHeaders() }),
+      fetch('/api/org/bays', { headers: getAuthHeaders() }),
+      fetch('/api/org/attendants', { headers: getAuthHeaders() })
+    ]);
+
+    if (dashRes.ok) {
+      const data = await dashRes.json();
+      if (data.success) {
+        state.orgDashboardData = data;
+        const org = data.organization || {};
+        const sub = data.subscription || {};
+        const kpis = data.kpis || {};
+
+        const orgNameEl = document.getElementById('orgAdminOrgName');
+        const planBadgeEl = document.getElementById('orgAdminPlanBadge');
+        if (orgNameEl) orgNameEl.textContent = org.name || 'Organization Fleet';
+        if (planBadgeEl) planBadgeEl.textContent = `${(sub.plan || 'growth').toUpperCase()} TIER`;
+
+        // Quotas
+        const facUsed = data.facilities_count || 1;
+        const facLimit = sub.max_facilities || 3;
+        const baysUsed = data.bays_count || 28;
+        const baysLimit = sub.max_bays || 100;
+        const attUsed = data.attendants_count || 2;
+        const attLimit = sub.max_attendants || 10;
+
+        document.getElementById('orgQuotaFacilitiesText').textContent = `${facUsed} / ${facLimit}`;
+        document.getElementById('orgQuotaBaysText').textContent = `${baysUsed} / ${baysLimit}`;
+        document.getElementById('orgQuotaAttendantsText').textContent = `${attUsed} / ${attLimit}`;
+
+        document.getElementById('orgQuotaFacilitiesBar').style.width = `${Math.min(100, Math.round((facUsed / facLimit) * 100))}%`;
+        document.getElementById('orgQuotaBaysBar').style.width = `${Math.min(100, Math.round((baysUsed / baysLimit) * 100))}%`;
+        document.getElementById('orgQuotaAttendantsBar').style.width = `${Math.min(100, Math.round((attUsed / attLimit) * 100))}%`;
+
+        // KPIs
+        document.getElementById('orgMetricFacilities').textContent = facUsed;
+        document.getElementById('orgMetric4WBays').textContent = kpis.bays_4w || 16;
+        document.getElementById('orgMetric2WBays').textContent = kpis.bays_2w || 12;
+        document.getElementById('orgMetricOccupancyPct').textContent = `${kpis.occupancy_rate || 0}%`;
+        document.getElementById('orgMetricTodayRevenue').textContent = `₹${kpis.revenue_today || 0}`;
+      }
+    }
+
+    if (facRes.ok) {
+      const data = await facRes.json();
+      if (data.success && Array.isArray(data.facilities)) {
+        state.orgFacilities = data.facilities;
+        renderOrgFacilitiesTable(data.facilities);
+        populateOrgFacilityDropdowns(data.facilities);
+      }
+    }
+
+    if (baysRes.ok) {
+      const data = await baysRes.json();
+      if (data.success && Array.isArray(data.bays)) {
+        state.orgBays = data.bays;
+        renderOrgBaysTable(data.bays);
+      }
+    }
+
+    if (attRes.ok) {
+      const data = await attRes.json();
+      if (data.success && Array.isArray(data.attendants)) {
+        state.orgAttendants = data.attendants;
+        renderOrgAttendantsTable(data.attendants);
+      }
+    }
+
+    initIcons();
+  } catch (err) {
+    showToast('Org Sync Warning', err.message, 'warning');
+  }
+}
+
+function renderOrgFacilitiesTable(facilities) {
+  const tbody = document.getElementById('orgFacilitiesTbody');
+  if (!tbody) return;
+
+  if (facilities.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-slate-500">No facilities registered.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = facilities.map(fac => `
+    <tr class="hover:bg-[var(--bg-surface-hover)] transition">
+      <td class="py-2.5 px-3 font-bold text-[var(--text-primary)]">${escapeHtml(fac.name)}</td>
+      <td class="py-2.5 px-3 font-mono text-blue-400">${escapeHtml(fac.code || fac.id)}</td>
+      <td class="py-2.5 px-3 text-[var(--text-secondary)]">${escapeHtml(fac.address || '-')}</td>
+      <td class="py-2.5 px-3 font-mono">${fac.total_capacity || fac.capacity || 30}</td>
+      <td class="py-2.5 px-3 font-mono text-emerald-400">${fac.occupied_count || 0}</td>
+      <td class="py-2.5 px-3">
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">OPERATIONAL</span>
+      </td>
+    </tr>
+  `).join('');
+}
+
+function populateOrgFacilityDropdowns(facilities) {
+  const select = document.getElementById('bulkBayFacilitySelect');
+  if (!select) return;
+  select.innerHTML = '<option value="">-- Main Facility --</option>' +
+    facilities.map(f => `<option value="${f.id}">${escapeHtml(f.name)} (${f.code || f.id})</option>`).join('');
+}
+
+function renderOrgBaysTable(bays) {
+  const tbody = document.getElementById('orgBaysTbody');
+  if (!tbody) return;
+
+  if (bays.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-slate-500">No bays provisioned yet.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = bays.map(bay => {
+    const isArchived = bay.is_archived === 1 || bay.status === 'ARCHIVED';
+    const statusColor = isArchived
+      ? 'bg-slate-800 text-slate-400'
+      : bay.status === 'OCCUPIED'
+        ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20'
+        : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20';
+
+    const archiveBtn = isArchived
+      ? `<span class="text-[10px] text-slate-500 font-mono">Archived</span>`
+      : `<button onclick="handleArchiveBay('${bay.id || bay.bay_number}')" class="btn-secondary text-[10px] py-1 px-2 text-rose-400 hover:bg-rose-500/10">Archive</button>`;
+
+    return `
+      <tr class="hover:bg-[var(--bg-surface-hover)] transition">
+        <td class="py-2 px-3 font-mono font-bold text-[var(--text-primary)]">${escapeHtml(bay.bay_number || bay.slot_id)}</td>
+        <td class="py-2 px-3 font-bold text-blue-400 font-mono">${escapeHtml(bay.vehicle_category || bay.category || '4W')}</td>
+        <td class="py-2 px-3 font-mono text-slate-400">${escapeHtml(bay.zone_id || 'Zone A')}</td>
+        <td class="py-2 px-3 text-[var(--text-secondary)]">${escapeHtml(bay.bay_type || 'STANDARD')}</td>
+        <td class="py-2 px-3">
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${statusColor}">${isArchived ? 'ARCHIVED' : bay.status || 'VACANT'}</span>
+        </td>
+        <td class="py-2 px-3 text-right">${archiveBtn}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function filterOrgBaysTable() {
+  const cat = document.getElementById('orgBayCategoryFilter')?.value || 'ALL';
+  const bays = state.orgBays || [];
+  if (cat === 'ALL') {
+    renderOrgBaysTable(bays);
+  } else {
+    renderOrgBaysTable(bays.filter(b => (b.vehicle_category || b.category) === cat));
+  }
+}
+
+async function handleCreateFacilitySubmit() {
+  const name = document.getElementById('newFacName')?.value.trim();
+  const code = document.getElementById('newFacCode')?.value.trim();
+  const capacity = parseInt(document.getElementById('newFacCapacity')?.value || '30', 10);
+  const address = document.getElementById('newFacAddress')?.value.trim();
+
+  if (!name || !code) {
+    showToast('Missing Fields', 'Facility name and code are required', 'warning');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/org/facilities', {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ name, code, total_capacity: capacity, address })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      closeAddFacilityModal();
+      showToast('Facility Created', `Added ${name}`, 'success');
+      loadOrgDashboard();
+    } else {
+      showToast('Creation Failed', data.error || 'Failed to add facility (check subscription limit)', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+async function handleBulkAddBaysSubmit() {
+  const prefix = document.getElementById('bulkBayPrefix')?.value.trim() || '4W-';
+  const category = document.getElementById('bulkBayCategory')?.value || '4W';
+  const startNum = parseInt(document.getElementById('bulkBayStartNum')?.value || '1', 10);
+  const count = parseInt(document.getElementById('bulkBayCount')?.value || '10', 10);
+  const facilityId = document.getElementById('bulkBayFacilitySelect')?.value || null;
+
+  try {
+    const res = await fetch('/api/org/bays/bulk', {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({
+        prefix,
+        vehicle_category: category,
+        start_number: startNum,
+        count,
+        facility_id: facilityId
+      })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      closeBulkAddBaysModal();
+      showToast('Bays Generated', `Successfully created ${data.created_count} bays`, 'success');
+      loadOrgDashboard();
+      loadSlots();
+    } else {
+      showToast('Generation Failed', data.error || 'Failed to create bays (check subscription capacity limit)', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+async function handleArchiveBay(bayId) {
+  if (!confirm(`Are you sure you want to archive bay ${bayId}? Archived bays cannot accept new vehicle entries, but historical parking and revenue records are permanently preserved.`)) {
+    return;
+  }
+
+  try {
+    const res = await fetch(`/api/org/bays/${bayId}`, {
+      method: 'DELETE',
+      headers: getAuthHeaders()
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showToast('Bay Archived', `Bay ${bayId} is now archived`, 'success');
+      loadOrgDashboard();
+      loadSlots();
+    } else {
+      showToast('Archival Blocked', data.error || 'Cannot archive bay with active vehicle session', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+function renderOrgAttendantsTable(attendants) {
+  const tbody = document.getElementById('orgAttendantsTbody');
+  if (!tbody) return;
+
+  if (attendants.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-slate-500">No staff members invited yet.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = attendants.map(att => `
+    <tr class="hover:bg-[var(--bg-surface-hover)] transition">
+      <td class="py-2.5 px-3 font-bold text-[var(--text-primary)]">${escapeHtml(att.full_name || att.name || 'Attendant')}</td>
+      <td class="py-2.5 px-3 font-mono text-blue-400">${escapeHtml(att.username || att.operator_id || '')}</td>
+      <td class="py-2.5 px-3 text-[var(--text-secondary)] font-mono text-[11px]">${escapeHtml(att.email || '')}</td>
+      <td class="py-2.5 px-3 text-slate-400">${escapeHtml(att.facility_name || 'Main Campus')}</td>
+      <td class="py-2.5 px-3 font-mono text-[11px]">${escapeHtml(att.assigned_gate || 'Gate 1')} • ${escapeHtml(att.shift || 'General')}</td>
+      <td class="py-2.5 px-3">
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">ACTIVE</span>
+      </td>
+    </tr>
+  `).join('');
+}
+
+async function handleInviteAttendantSubmit() {
+  const name = document.getElementById('inviteAttendantName')?.value.trim();
+  const email = document.getElementById('inviteAttendantEmail')?.value.trim();
+  const gate = document.getElementById('inviteAttendantGate')?.value.trim();
+  const shift = document.getElementById('inviteAttendantShift')?.value;
+
+  if (!email) {
+    showToast('Missing Email', 'Attendant email is required', 'warning');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/org/attendants/invite', {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({
+        email,
+        full_name: name,
+        assigned_gate: gate,
+        shift
+      })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      closeInviteAttendantModal();
+      showToast('Attendant Invited', `Single-use invitation generated for ${email}`, 'success');
+      if (data.invite_url) {
+        showInviteResultModal(data.invite_url);
+      }
+      loadOrgDashboard();
+    } else {
+      showToast('Invitation Failed', data.error || 'Failed to invite attendant (check attendant quota limit)', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+// --- Customer Onboarding Enquiry Submission ---
+async function handleOnboardingSubmit() {
+  const businessName = document.getElementById('obBusinessName')?.value.trim();
+  const businessType = document.getElementById('obBusinessType')?.value;
+  const ownerName = document.getElementById('obOwnerName')?.value.trim();
+  const email = document.getElementById('obEmail')?.value.trim();
+  const phone = document.getElementById('obPhone')?.value.trim();
+  const address = document.getElementById('obAddress')?.value.trim();
+  const facilities = parseInt(document.getElementById('obFacilities')?.value || '1', 10);
+  const bays4w = parseInt(document.getElementById('ob4WBays')?.value || '20', 10);
+  const bays2w = parseInt(document.getElementById('ob2WBays')?.value || '15', 10);
+  const baysEv = parseInt(document.getElementById('obEVBays')?.value || '4', 10);
+  const plan = document.getElementById('obSubscriptionPlan')?.value || 'growth';
+
+  if (!businessName || !ownerName || !email) {
+    showToast('Missing Fields', 'Business name, contact person, and email are required', 'warning');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/onboarding/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        business_name: businessName,
+        business_type: businessType,
+        owner_name: ownerName,
+        contact_email: email,
+        mobile_number: phone,
+        address,
+        facilities_count: facilities,
+        bays_4w: bays4w,
+        bays_2w: bays2w,
+        bays_ev: baysEv,
+        plan
+      })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showToast('Enquiry Submitted', 'Your onboarding request has been submitted for Platform review.', 'success');
+      alert(`Thank you, ${ownerName}!\n\nYour onboarding enquiry for "${businessName}" has been received.\nOur Platform Administration team will verify your parking capacity and dispatch a secure single-use Organization Admin invitation to ${email}.`);
+      navigateTo('login');
+    } else {
+      showToast('Submission Failed', data.error || 'Failed to submit onboarding request', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+// --- Invitation Acceptance Handler ---
+async function handleAcceptInviteSubmit() {
+  const token = document.getElementById('inviteTokenInput')?.value.trim();
+  const fullName = document.getElementById('inviteFullNameInput')?.value.trim();
+  const pass = document.getElementById('invitePasswordInput')?.value.trim();
+  const confirmPass = document.getElementById('inviteConfirmPasswordInput')?.value.trim();
+
+  if (!token || !pass) {
+    showToast('Missing Fields', 'Invitation token and password are required', 'warning');
+    return;
+  }
+
+  if (pass.length < 8) {
+    showToast('Password Too Short', 'Password must be at least 8 characters long', 'warning');
+    return;
+  }
+
+  if (pass !== confirmPass) {
+    showToast('Password Mismatch', 'Passwords do not match', 'warning');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/auth/invitations/accept', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, password: pass, full_name: fullName })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      state.token = data.token;
+      state.currentOperator = data.user.username;
+      state.role = data.user.role;
+      state.orgId = data.user.organization_id || null;
+
+      localStorage.setItem('epark_operator_token', data.token);
+      localStorage.setItem('epark_operator_id', data.user.username);
+      localStorage.setItem('epark_operator_name', data.user.full_name || data.user.username);
+      localStorage.setItem('epark_operator_email', data.user.email || '');
+      localStorage.setItem('epark_user_role', data.user.role);
+      if (data.user.organization_id) {
+        localStorage.setItem('epark_org_id', data.user.organization_id);
+      }
+
+      updateUserDisplay();
+      renderNavigationForRole(data.user.role);
+
+      showToast('Account Activated', `Welcome to eParkNiyantran, ${state.currentUser.name}!`, 'success');
+
+      if (data.user.role === 'PLATFORM_SUPER_ADMIN') {
+        navigateTo('platform-dashboard');
+      } else if (data.user.role === 'ORGANIZATION_ADMIN') {
+        navigateTo('org-dashboard');
+      } else {
+        navigateTo('dashboard');
+      }
+    } else {
+      showToast('Activation Failed', data.error || 'Invalid or expired invitation token', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+// --- Forgot & Reset Password Handlers ---
+function openForgotPasswordModal(e) {
+  if (e) e.preventDefault();
+  document.getElementById('modalForgotPassword')?.classList.add('open');
+}
+
+function closeForgotPasswordModal() {
+  document.getElementById('modalForgotPassword')?.classList.remove('open');
+}
+
+async function handleForgotPasswordSubmit() {
+  const identifier = document.getElementById('forgotEmailOrUser')?.value.trim();
+  if (!identifier) {
+    showToast('Missing Field', 'Please enter your username or email', 'warning');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/auth/password-reset/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: identifier })
+    });
+    const data = await res.json();
+    closeForgotPasswordModal();
+
+    if (res.ok && data.success) {
+      if (data.reset_token) {
+        openResetPasswordModal(data.reset_token);
+        showToast('Reset Token Generated', 'Token ready for password change', 'info');
+      } else {
+        showToast('Request Dispatched', 'If the account exists, instructions have been dispatched.', 'success');
+      }
+    } else {
+      showToast('Reset Failed', data.error || 'Unable to request password reset', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+function openResetPasswordModal(prefillToken) {
+  const modal = document.getElementById('modalResetPassword');
+  if (modal) {
+    if (prefillToken) {
+      const tokenInput = document.getElementById('resetTokenInput');
+      if (tokenInput) tokenInput.value = prefillToken;
+    }
+    modal.classList.add('open');
+  }
+}
+
+function closeResetPasswordModal() {
+  document.getElementById('modalResetPassword')?.classList.remove('open');
+}
+
+async function handleResetPasswordSubmit() {
+  const token = document.getElementById('resetTokenInput')?.value.trim();
+  const newPass = document.getElementById('resetNewPassword')?.value.trim();
+  const confirmPass = document.getElementById('resetConfirmPassword')?.value.trim();
+
+  if (!token || !newPass) {
+    showToast('Missing Fields', 'Token and new password are required', 'warning');
+    return;
+  }
+
+  if (newPass.length < 8) {
+    showToast('Password Too Short', 'Password must be at least 8 characters long', 'warning');
+    return;
+  }
+
+  if (newPass !== confirmPass) {
+    showToast('Password Mismatch', 'Passwords do not match', 'warning');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/auth/password-reset/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, new_password: newPass })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      closeResetPasswordModal();
+      showToast('Password Changed', 'Password updated successfully. Please sign in.', 'success');
+      navigateTo('login');
+    } else {
+      showToast('Reset Failed', data.error || 'Invalid or expired password reset token', 'error');
+    }
+  } catch (err) {
+    showToast('Error', err.message, 'error');
+  }
+}
+
+// --- Modal Helper Functions ---
+function openCreateOrgModal() {
+  document.getElementById('modalCreateOrg')?.classList.add('open');
+}
+
+function closeCreateOrgModal() {
+  document.getElementById('modalCreateOrg')?.classList.remove('open');
+}
+
+function openAddFacilityModal() {
+  document.getElementById('modalAddFacility')?.classList.add('open');
+}
+
+function closeAddFacilityModal() {
+  document.getElementById('modalAddFacility')?.classList.remove('open');
+}
+
+function openBulkAddBaysModal() {
+  document.getElementById('modalBulkAddBays')?.classList.add('open');
+}
+
+function closeBulkAddBaysModal() {
+  document.getElementById('modalBulkAddBays')?.classList.remove('open');
+}
+
+function openInviteAttendantModal() {
+  document.getElementById('modalInviteAttendant')?.classList.add('open');
+}
+
+function closeInviteAttendantModal() {
+  document.getElementById('modalInviteAttendant')?.classList.remove('open');
+}
+
+function showInviteResultModal(inviteUrl) {
+  const modal = document.getElementById('modalInviteResult');
+  const input = document.getElementById('inviteResultLink');
+  if (modal && input) {
+    input.value = inviteUrl;
+    modal.classList.add('open');
+    initIcons();
+  }
+}
+
+function closeInviteResultModal() {
+  document.getElementById('modalInviteResult')?.classList.remove('open');
+}
+
+function copyInviteResultLink() {
+  const input = document.getElementById('inviteResultLink');
+  if (!input) return;
+  input.select();
+  navigator.clipboard.writeText(input.value).then(() => {
+    showToast('Copied', 'Invitation link copied to clipboard', 'info');
+  }).catch(() => {
+    document.execCommand('copy');
+    showToast('Copied', 'Invitation link copied to clipboard', 'info');
+  });
 }

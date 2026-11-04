@@ -26,7 +26,7 @@
 <body>
 
   <!-- ======================================================================== -->
-  <!-- 1. AUTHENTICATION SCREENS (LOGIN & ATTENDANT REGISTRATION)              -->
+  <!-- 1. AUTHENTICATION SCREENS (LOGIN, ONBOARDING ENQUIRY & ACCEPT INVITE)    -->
   <!-- ======================================================================== -->
   <div id="authContainer" class="hidden auth-page-container">
     
@@ -35,8 +35,8 @@
       <!-- Left Banner (Branding) -->
       <div class="relative hidden md:flex flex-col justify-between p-8 sm:p-10 auth-glass-card-left">
         <div class="space-y-4">
-          <div class="flex items-center space-x-3.5">
-            <img src="/images/logo.png" alt="eParkNiyantran" class="h-10 w-auto object-contain flex-shrink-0">
+          <div class="flex items-center space-x-3">
+            <img src="/images/logo.png" alt="eParkNiyantran" class="h-7 w-7 object-contain flex-shrink-0">
             <div>
               <h2 class="text-xl font-bold text-white tracking-tight leading-none">eParkNiyantran</h2>
               <p class="text-[11px] text-blue-400 font-medium mt-1">Smart Parking Management System</p>
@@ -47,7 +47,7 @@
         <div class="my-6 space-y-3">
           <div class="auth-feature-pill">
             <i data-lucide="shield-check" class="w-4 h-4 text-emerald-400 shrink-0"></i>
-            <span>Secure Role-Based Attendant Access</span>
+            <span>Secure Role-Based Access Control</span>
           </div>
           <div class="auth-feature-pill">
             <i data-lucide="scan" class="w-4 h-4 text-blue-400 shrink-0"></i>
@@ -60,8 +60,8 @@
         </div>
 
         <div class="text-[11px] text-slate-400 flex items-center justify-between border-t border-slate-700/60 pt-4">
-          <span>Production SaaS v1.2</span>
-          <span>College &amp; Campus Edition</span>
+          <span>Production SaaS v2.0</span>
+          <span>Multi-Tenant Enterprise</span>
         </div>
       </div>
 
@@ -69,7 +69,7 @@
       <div class="p-8 sm:p-10 flex flex-col justify-center">
         <div class="mb-6">
           <h3 class="text-2xl font-bold text-white tracking-tight">Welcome Back</h3>
-          <p class="text-xs text-slate-400 mt-1">Sign in to your parking attendant account</p>
+          <p class="text-xs text-slate-400 mt-1">Sign in to your parking account</p>
         </div>
 
         <form id="loginForm" class="space-y-4" onsubmit="event.preventDefault(); handleLoginSubmit();">
@@ -77,7 +77,7 @@
             <label class="block text-xs font-semibold text-slate-300 mb-1.5">Email or Username</label>
             <div class="relative">
               <i data-lucide="user" class="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5"></i>
-              <input type="text" id="loginUsername" required placeholder="Username or Operator ID" class="auth-glass-input pl-10 pr-4">
+              <input type="text" id="loginUsername" required placeholder="Email or Username" class="auth-glass-input pl-10 pr-4">
             </div>
           </div>
 
@@ -97,7 +97,7 @@
               <input type="checkbox" id="loginRememberMe" class="rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-0">
               <span>Remember me</span>
             </label>
-            <a href="#" id="linkForgotPassword" class="text-blue-400 hover:text-blue-300 font-medium">Forgot password?</a>
+            <a href="#" id="linkForgotPassword" onclick="openForgotPasswordModal(event)" class="text-blue-400 hover:text-blue-300 font-medium">Forgot password?</a>
           </div>
 
           <button type="submit" id="btnLoginSubmit" class="auth-btn-primary mt-2">
@@ -106,63 +106,158 @@
           </button>
         </form>
 
-        <div class="mt-6 text-center text-xs text-slate-400">
-          <span>Don't have an attendant account?</span>
-          <a href="#register" id="linkToRegister" class="text-blue-400 hover:text-blue-300 font-semibold ml-1">Register here</a>
+        <div class="mt-6 pt-4 border-t border-slate-700/60 flex flex-col items-center space-y-2 text-xs text-slate-400">
+          <div>
+            <span>New customer?</span>
+            <a href="#register" id="linkToRegister" class="text-blue-400 hover:text-blue-300 font-semibold ml-1">Onboard Organization</a>
+          </div>
+          <div>
+            <span>Have an invitation token?</span>
+            <a href="#accept-invite" id="linkToAcceptInvite" class="text-emerald-400 hover:text-emerald-300 font-semibold ml-1">Accept Invite</a>
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- REGISTRATION VIEW -->
-    <div id="view-register" class="hidden w-full max-w-lg auth-glass-card p-8 sm:p-10 shadow-2xl">
+    <!-- CUSTOMER ORGANIZATION ONBOARDING ENQUIRY VIEW -->
+    <div id="view-register" class="hidden w-full max-w-2xl auth-glass-card p-8 sm:p-10 shadow-2xl">
       <div class="mb-6">
-        <div class="flex items-center space-x-3 mb-3">
-          <img src="/images/logo.png" alt="eParkNiyantran" class="h-9 w-auto object-contain flex-shrink-0">
+        <div class="flex items-center space-x-3 mb-2">
+          <img src="/images/logo.png" alt="eParkNiyantran" class="h-7 w-7 object-contain flex-shrink-0">
           <div>
-            <h3 class="text-xl font-bold text-white tracking-tight leading-none">Create Attendant Account</h3>
-            <p class="text-xs text-slate-400 mt-1">Register as a terminal operator or gate attendant</p>
+            <h3 class="text-xl font-bold text-white tracking-tight leading-none">Onboard Your Parking Business</h3>
+            <p class="text-xs text-slate-400 mt-1">Submit your enterprise parking requirements for Platform review &amp; provisioning</p>
           </div>
         </div>
       </div>
 
-      <form id="registerForm" class="space-y-3.5" onsubmit="event.preventDefault(); handleRegisterSubmit();">
-        <div>
-          <label class="block text-xs font-semibold text-slate-300 mb-1">Full Name</label>
-          <input type="text" id="regFullName" required placeholder="Meet Alshi" class="auth-glass-input px-3.5">
+      <form id="onboardingRequestForm" class="space-y-4" onsubmit="event.preventDefault(); handleOnboardingSubmit();">
+        <div class="p-3.5 rounded-xl bg-slate-900/60 border border-slate-700/60 space-y-3">
+          <h4 class="text-xs font-bold text-blue-400 uppercase tracking-wider">1. Business Information</h4>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-slate-300 mb-1">Company / Business Name *</label>
+              <input type="text" id="obBusinessName" required placeholder="Metro Parking Solutions Pvt Ltd" class="auth-glass-input px-3.5">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-300 mb-1">Business Type *</label>
+              <select id="obBusinessType" required class="auth-glass-input px-3.5 bg-slate-900 text-slate-200">
+                <option value="COMMERCIAL">Commercial / Public Parking</option>
+                <option value="CAMPUS">University / College Campus</option>
+                <option value="MALL">Shopping Mall / Retail Center</option>
+                <option value="HOSPITAL">Hospital / Healthcare Facility</option>
+                <option value="TRANSIT">Railway / Metro / Airport Station</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-300 mb-1">Owner / Contact Person *</label>
+              <input type="text" id="obOwnerName" required placeholder="Meet Alshi" class="auth-glass-input px-3.5">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-300 mb-1">Contact Email *</label>
+              <input type="email" id="obEmail" required placeholder="admin@metroparking.in" class="auth-glass-input px-3.5">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-300 mb-1">Mobile Phone *</label>
+              <input type="tel" id="obPhone" required placeholder="+91 98765 43210" class="auth-glass-input px-3.5">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-300 mb-1">City / Facility Location *</label>
+              <input type="text" id="obAddress" required placeholder="Pune, Maharashtra" class="auth-glass-input px-3.5">
+            </div>
+          </div>
         </div>
 
-        <div>
-          <label class="block text-xs font-semibold text-slate-300 mb-1">Email ID (College / Institution)</label>
-          <input type="email" id="regEmail" required placeholder="meetalshi19@gmail.com" class="auth-glass-input px-3.5">
-        </div>
-
-        <div>
-          <label class="block text-xs font-semibold text-slate-300 mb-1">Username / Attendant ID</label>
-          <input type="text" id="regUsername" required placeholder="OP-ATTENDANT-03" class="auth-glass-input px-3.5">
-        </div>
-
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="block text-xs font-semibold text-slate-300 mb-1">Password</label>
-            <input type="password" id="regPassword" required placeholder="••••••••" class="auth-glass-input px-3.5">
+        <div class="p-3.5 rounded-xl bg-slate-900/60 border border-slate-700/60 space-y-3">
+          <h4 class="text-xs font-bold text-emerald-400 uppercase tracking-wider">2. Parking Capacity &amp; Plan</h4>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div>
+              <label class="block font-semibold text-slate-300 mb-1">Facilities</label>
+              <input type="number" id="obFacilities" min="1" value="1" class="auth-glass-input px-3">
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-300 mb-1">4W Bays</label>
+              <input type="number" id="ob4WBays" min="0" value="20" class="auth-glass-input px-3">
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-300 mb-1">2W Bays</label>
+              <input type="number" id="ob2WBays" min="0" value="15" class="auth-glass-input px-3">
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-300 mb-1">EV Bays</label>
+              <input type="number" id="obEVBays" min="0" value="4" class="auth-glass-input px-3">
+            </div>
           </div>
           <div>
-            <label class="block text-xs font-semibold text-slate-300 mb-1">Confirm Password</label>
-            <input type="password" id="regConfirmPassword" required placeholder="••••••••" class="auth-glass-input px-3.5">
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Target Subscription Tier</label>
+            <select id="obSubscriptionPlan" class="auth-glass-input px-3.5 bg-slate-900 text-slate-200">
+              <option value="growth">Growth Tier (Up to 3 Facilities, 100 Bays, 10 Attendants)</option>
+              <option value="starter">Starter Tier (1 Facility, 30 Bays, 3 Attendants)</option>
+              <option value="enterprise">Enterprise Tier (Unlimited Facilities, 500+ Bays)</option>
+            </select>
           </div>
         </div>
 
         <div class="pt-2">
-          <button type="submit" id="btnRegisterSubmit" class="auth-btn-primary">
-            <span>Create Account</span>
-            <i data-lucide="check" class="w-4 h-4"></i>
+          <button type="submit" id="btnSubmitOnboarding" class="auth-btn-primary">
+            <span>Submit Customer Onboarding Request</span>
+            <i data-lucide="send" class="w-4 h-4"></i>
           </button>
         </div>
       </form>
 
       <div class="mt-6 text-center text-xs text-slate-400 border-t border-slate-700/60 pt-4">
-        <span>Already have an attendant account?</span>
-        <a href="#login" id="linkToLogin" class="text-blue-400 hover:text-blue-300 font-semibold ml-1">Sign In</a>
+        <span>Already have an account?</span>
+        <a href="#login" class="text-blue-400 hover:text-blue-300 font-semibold ml-1">Sign In</a>
+      </div>
+    </div>
+
+    <!-- INVITATION ACCEPTANCE VIEW -->
+    <div id="view-accept-invite" class="hidden w-full max-w-lg auth-glass-card p-8 sm:p-10 shadow-2xl">
+      <div class="mb-6">
+        <div class="flex items-center space-x-3 mb-2">
+          <img src="/images/logo.png" alt="eParkNiyantran" class="h-7 w-7 object-contain flex-shrink-0">
+          <div>
+            <h3 class="text-xl font-bold text-white tracking-tight leading-none">Accept Invitation</h3>
+            <p class="text-xs text-slate-400 mt-1">Activate your Organization Admin or Attendant account</p>
+          </div>
+        </div>
+      </div>
+
+      <form id="acceptInviteForm" class="space-y-4" onsubmit="event.preventDefault(); handleAcceptInviteSubmit();">
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1">Single-Use Invitation Token *</label>
+          <input type="text" id="inviteTokenInput" required placeholder="inv_abc123xyz..." class="auth-glass-input font-mono px-3.5">
+          <span class="text-[10px] text-slate-400">Paste the token provided by Platform Admin or your Organization Admin</span>
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1">Your Full Name (Optional)</label>
+          <input type="text" id="inviteFullNameInput" placeholder="John Doe" class="auth-glass-input px-3.5">
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Set Password *</label>
+            <input type="password" id="invitePasswordInput" required placeholder="At least 8 chars" class="auth-glass-input px-3.5">
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Confirm Password *</label>
+            <input type="password" id="inviteConfirmPasswordInput" required placeholder="Repeat password" class="auth-glass-input px-3.5">
+          </div>
+        </div>
+
+        <div class="pt-2">
+          <button type="submit" id="btnAcceptInviteSubmit" class="auth-btn-primary">
+            <span>Activate Account &amp; Sign In</span>
+            <i data-lucide="shield-check" class="w-4 h-4"></i>
+          </button>
+        </div>
+      </form>
+
+      <div class="mt-6 text-center text-xs text-slate-400 border-t border-slate-700/60 pt-4">
+        <span>Back to</span>
+        <a href="#login" class="text-blue-400 hover:text-blue-300 font-semibold ml-1">Sign In</a>
       </div>
     </div>
   </div>
@@ -178,8 +273,8 @@
       
       <!-- Brand Logo & Header -->
       <div class="h-16 flex items-center justify-between px-5 border-b border-[var(--border-subtle)]">
-        <div class="flex items-center space-x-2.5 overflow-hidden cursor-pointer" onclick="navigateTo('dashboard')">
-          <img src="/images/logo.png" alt="eParkNiyantran" class="h-8 w-auto max-w-[32px] object-contain flex-shrink-0">
+        <div class="flex items-center space-x-2.5 overflow-hidden cursor-pointer" onclick="navigateToRoleHome()">
+          <img src="/images/logo.png" alt="eParkNiyantran" class="h-7 w-7 object-contain flex-shrink-0">
           <div class="sidebar-brand-text truncate">
             <h1 class="font-bold text-sm text-[var(--text-primary)] tracking-tight leading-none">eParkNiyantran</h1>
           </div>
@@ -190,64 +285,127 @@
         </button>
       </div>
 
-      <!-- Navigation Routes -->
-      <nav class="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+      <!-- Navigation Routes (Dynamically Filtered by Role in app.js) -->
+      <nav id="sidebarNav" class="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
         
-        <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] px-3 mb-2 sidebar-text">
-          Operations
+        <!-- === PLATFORM SUPER ADMIN NAV SECTION === -->
+        <div class="nav-section-platform hidden space-y-1">
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-blue-400 px-3 mb-2 sidebar-text">
+            Platform Fleet
+          </div>
+
+          <a data-route="platform-dashboard" class="nav-item">
+            <i data-lucide="building-2" class="w-4 h-4 flex-shrink-0 text-blue-400"></i>
+            <span class="sidebar-text truncate">Overview &amp; Orgs</span>
+          </a>
+
+          <a data-route="platform-requests" class="nav-item">
+            <i data-lucide="inbox" class="w-4 h-4 flex-shrink-0 text-amber-400"></i>
+            <span class="sidebar-text truncate">Customer Requests</span>
+            <span id="sidebarRequestsBadge" class="sidebar-badge ml-auto px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/30 hidden">0</span>
+          </a>
+
+          <a data-route="platform-plans" class="nav-item">
+            <i data-lucide="layers" class="w-4 h-4 flex-shrink-0 text-indigo-400"></i>
+            <span class="sidebar-text truncate">Subscription Plans</span>
+          </a>
+
+          <a data-route="platform-audit" class="nav-item">
+            <i data-lucide="shield-alert" class="w-4 h-4 flex-shrink-0 text-purple-400"></i>
+            <span class="sidebar-text truncate">Platform Audit Logs</span>
+          </a>
         </div>
 
-        <a data-route="dashboard" class="nav-item active">
-          <i data-lucide="layout-dashboard" class="w-4 h-4 flex-shrink-0"></i>
-          <span class="sidebar-text truncate">Dashboard</span>
-        </a>
+        <!-- === ORGANIZATION ADMIN NAV SECTION === -->
+        <div class="nav-section-org hidden space-y-1">
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-emerald-400 px-3 mb-2 sidebar-text">
+            Organization Fleet
+          </div>
 
-        <a data-route="entry" class="nav-item">
-          <i data-lucide="log-in" class="w-4 h-4 flex-shrink-0 text-blue-500"></i>
-          <span class="sidebar-text truncate">Vehicle Entry</span>
-        </a>
+          <a data-route="org-dashboard" class="nav-item">
+            <i data-lucide="gauge" class="w-4 h-4 flex-shrink-0 text-emerald-400"></i>
+            <span class="sidebar-text truncate">Org Dashboard</span>
+          </a>
 
-        <a data-route="exit" class="nav-item">
-          <i data-lucide="log-out" class="w-4 h-4 flex-shrink-0 text-emerald-500"></i>
-          <span class="sidebar-text truncate">Vehicle Exit &amp; Billing</span>
-        </a>
+          <a data-route="org-facilities" class="nav-item">
+            <i data-lucide="map-pin" class="w-4 h-4 flex-shrink-0 text-blue-400"></i>
+            <span class="sidebar-text truncate">Facilities &amp; Bays</span>
+          </a>
 
-        <a data-route="grid" class="nav-item">
-          <i data-lucide="layout-grid" class="w-4 h-4 flex-shrink-0 text-indigo-400"></i>
-          <span class="sidebar-text truncate">Live Parking Grid</span>
-        </a>
-
-        <a data-route="sessions" class="nav-item">
-          <i data-lucide="timer" class="w-4 h-4 flex-shrink-0 text-amber-500"></i>
-          <span class="sidebar-text truncate">Active Sessions</span>
-          <span id="sidebarSessionBadge" class="sidebar-badge ml-auto px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30">1</span>
-        </a>
-
-        <a data-route="history" class="nav-item">
-          <i data-lucide="history" class="w-4 h-4 flex-shrink-0 text-cyan-400"></i>
-          <span class="sidebar-text truncate">Session History</span>
-          <span id="sidebarHistoryBadge" class="sidebar-badge ml-auto px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-cyan-500/20 text-cyan-400 border border-cyan-500/30">0</span>
-        </a>
-
-        <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] px-3 mt-5 mb-2 sidebar-text">
-          Management
+          <a data-route="org-attendants" class="nav-item">
+            <i data-lucide="users" class="w-4 h-4 flex-shrink-0 text-indigo-400"></i>
+            <span class="sidebar-text truncate">Staff &amp; Attendants</span>
+          </a>
         </div>
 
-        <a data-route="reports" class="nav-item">
-          <i data-lucide="bar-chart-3" class="w-4 h-4 flex-shrink-0 text-purple-400"></i>
-          <span class="sidebar-text truncate">Reports &amp; Finance</span>
-        </a>
+        <!-- === ATTENDANT / OPERATIONAL SECTION === -->
+        <div class="nav-section-attendant space-y-1">
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] px-3 mb-2 sidebar-text">
+            Terminal Operations
+          </div>
 
-        <a data-route="exceptions" class="nav-item">
-          <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0 text-rose-500"></i>
-          <span class="sidebar-text truncate">Exceptions &amp; Bans</span>
-          <span id="sidebarExceptionBadge" class="sidebar-badge ml-auto px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-500/20 text-rose-400 border border-rose-500/30">0</span>
-        </a>
+          <a data-route="dashboard" class="nav-item active">
+            <i data-lucide="layout-dashboard" class="w-4 h-4 flex-shrink-0"></i>
+            <span class="sidebar-text truncate">Dashboard</span>
+          </a>
 
-        <a data-route="settings" class="nav-item">
-          <i data-lucide="settings" class="w-4 h-4 flex-shrink-0 text-slate-400"></i>
-          <span class="sidebar-text truncate">Settings</span>
-        </a>
+          <a data-route="entry" class="nav-item">
+            <i data-lucide="log-in" class="w-4 h-4 flex-shrink-0 text-blue-500"></i>
+            <span class="sidebar-text truncate">Vehicle Entry</span>
+          </a>
+
+          <a data-route="exit" class="nav-item">
+            <i data-lucide="log-out" class="w-4 h-4 flex-shrink-0 text-emerald-500"></i>
+            <span class="sidebar-text truncate">Vehicle Exit &amp; Billing</span>
+          </a>
+        </div>
+
+        <!-- === SHARED MONITORING & DATA SECTION === -->
+        <div class="nav-section-shared space-y-1">
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] px-3 mt-4 mb-2 sidebar-text">
+            Live Monitoring
+          </div>
+
+          <a data-route="grid" class="nav-item">
+            <i data-lucide="layout-grid" class="w-4 h-4 flex-shrink-0 text-indigo-400"></i>
+            <span class="sidebar-text truncate">Live Parking Grid</span>
+          </a>
+
+          <a data-route="sessions" class="nav-item">
+            <i data-lucide="timer" class="w-4 h-4 flex-shrink-0 text-amber-500"></i>
+            <span class="sidebar-text truncate">Active Sessions</span>
+            <span id="sidebarSessionBadge" class="sidebar-badge ml-auto px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30">0</span>
+          </a>
+
+          <a data-route="history" class="nav-item">
+            <i data-lucide="history" class="w-4 h-4 flex-shrink-0 text-cyan-400"></i>
+            <span class="sidebar-text truncate">Session History</span>
+            <span id="sidebarHistoryBadge" class="sidebar-badge ml-auto px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-cyan-500/20 text-cyan-400 border border-cyan-500/30">0</span>
+          </a>
+        </div>
+
+        <!-- === SHARED MANAGEMENT SECTION === -->
+        <div class="nav-section-management space-y-1">
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] px-3 mt-4 mb-2 sidebar-text">
+            Governance
+          </div>
+
+          <a data-route="reports" class="nav-item">
+            <i data-lucide="bar-chart-3" class="w-4 h-4 flex-shrink-0 text-purple-400"></i>
+            <span class="sidebar-text truncate">Reports &amp; Finance</span>
+          </a>
+
+          <a data-route="exceptions" class="nav-item">
+            <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0 text-rose-500"></i>
+            <span class="sidebar-text truncate">Exceptions &amp; Bans</span>
+            <span id="sidebarExceptionBadge" class="sidebar-badge ml-auto px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-500/20 text-rose-400 border border-rose-500/30">0</span>
+          </a>
+
+          <a data-route="settings" class="nav-item">
+            <i data-lucide="settings" class="w-4 h-4 flex-shrink-0 text-slate-400"></i>
+            <span class="sidebar-text truncate">Settings</span>
+          </a>
+        </div>
       </nav>
 
       <!-- Sidebar Footer (Attendant Card) -->
@@ -373,6 +531,530 @@
 
       <!-- VIEW PANELS CONTAINER -->
       <main class="app-content">
+
+        <!-- ================================================================== -->
+        <!-- VIEW: PLATFORM SUPER ADMIN DASHBOARD (#platform-dashboard)         -->
+        <!-- ================================================================== -->
+        <section id="view-platform-dashboard" class="view-panel hidden space-y-6">
+          
+          <!-- Platform Header Banner -->
+          <div class="saas-card p-6 relative overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-4 border-l-4 border-l-blue-500">
+            <div class="space-y-1 z-10">
+              <div class="flex items-center space-x-2">
+                <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-400 border border-blue-500/30 uppercase tracking-wider">Platform Super Admin</span>
+                <span class="text-xs text-[var(--text-muted)]">• Multi-Tenant SaaS Master Console</span>
+              </div>
+              <h2 class="text-2xl font-bold text-[var(--text-primary)] tracking-tight">
+                Platform Fleet Administration
+              </h2>
+              <p class="text-xs text-[var(--text-muted)]">
+                Govern customer organizations, approve onboarding enquiries, allocate capacity quotas &amp; audit system telemetry
+              </p>
+            </div>
+
+            <div class="flex items-center space-x-3 z-10">
+              <button onclick="openCreateOrgModal()" class="btn-primary text-xs py-2 px-3.5">
+                <i data-lucide="plus-circle" class="w-4 h-4"></i>
+                <span>+ New Organization</span>
+              </button>
+              <button onclick="loadPlatformDashboard()" class="btn-secondary text-xs py-2 px-3">
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Platform KPI Summary Cards -->
+          <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Organizations</span>
+                <div class="metric-icon-box bg-blue-500/10 text-blue-400">
+                  <i data-lucide="building-2" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-[var(--text-primary)] font-mono" id="platMetricTotalOrgs">0</div>
+              <span class="text-[10px] text-emerald-400 font-medium" id="platMetricActiveOrgsBadge">0 Active</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Facilities</span>
+                <div class="metric-icon-box bg-indigo-500/10 text-indigo-400">
+                  <i data-lucide="map-pin" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-[var(--text-primary)] font-mono" id="platMetricTotalFacilities">0</div>
+              <span class="text-[10px] text-[var(--text-secondary)]">Across all orgs</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Total Bays</span>
+                <div class="metric-icon-box bg-purple-500/10 text-purple-400">
+                  <i data-lucide="layers" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-[var(--text-primary)] font-mono" id="platMetricTotalBays">0</div>
+              <span class="text-[10px] text-[var(--text-secondary)]">Global capacity</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Occupied Bays</span>
+                <div class="metric-icon-box bg-amber-500/10 text-amber-400">
+                  <i data-lucide="car" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-amber-400 font-mono" id="platMetricOccupiedBays">0</div>
+              <span class="text-[10px] text-[var(--text-secondary)]">Live parked</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Staff &amp; Attendants</span>
+                <div class="metric-icon-box bg-emerald-500/10 text-emerald-400">
+                  <i data-lucide="users" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-emerald-400 font-mono" id="platMetricAttendants">0</div>
+              <span class="text-[10px] text-[var(--text-secondary)]">Terminal operators</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Active Plans</span>
+                <div class="metric-icon-box bg-cyan-500/10 text-cyan-400">
+                  <i data-lucide="credit-card" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-cyan-400 font-mono" id="platMetricActiveSubscriptions">0</div>
+              <span class="text-[10px] text-[var(--text-secondary)]">Paid SaaS tiers</span>
+            </div>
+          </div>
+
+          <!-- Platform Navigation Tabs -->
+          <div class="flex items-center space-x-2 border-b border-[var(--border-subtle)] pb-2 text-xs font-semibold">
+            <button id="platTabBtnOrgs" onclick="switchPlatTab('orgs')" class="px-3.5 py-1.5 rounded-lg bg-blue-600 text-white transition flex items-center space-x-1.5">
+              <i data-lucide="building-2" class="w-3.5 h-3.5"></i>
+              <span>Customer Organizations</span>
+            </button>
+            <button id="platTabBtnRequests" onclick="switchPlatTab('requests')" class="px-3.5 py-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition flex items-center space-x-1.5">
+              <i data-lucide="inbox" class="w-3.5 h-3.5 text-amber-400"></i>
+              <span>Onboarding Enquiries</span>
+              <span id="platRequestsCountBadge" class="ml-1 px-1.5 py-0.2 rounded-full text-[9px] bg-amber-500/20 text-amber-400 border border-amber-500/30">0</span>
+            </button>
+            <button id="platTabBtnPlans" onclick="switchPlatTab('plans')" class="px-3.5 py-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition flex items-center space-x-1.5">
+              <i data-lucide="layers" class="w-3.5 h-3.5 text-indigo-400"></i>
+              <span>Subscription Plans</span>
+            </button>
+            <button id="platTabBtnAudit" onclick="switchPlatTab('audit')" class="px-3.5 py-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition flex items-center space-x-1.5">
+              <i data-lucide="shield-alert" class="w-3.5 h-3.5 text-purple-400"></i>
+              <span>Platform Audit Trail</span>
+            </button>
+          </div>
+
+          <!-- TAB 1: Organizations Table -->
+          <div id="platPanelOrgs" class="saas-card p-6 space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+              <div>
+                <h3 class="text-sm font-bold text-[var(--text-primary)]">Customer Organizations</h3>
+                <p class="text-xs text-[var(--text-muted)]">Active parking operators with isolated database records and quota allocations</p>
+              </div>
+              <div class="flex items-center space-x-2">
+                <input type="text" id="platOrgSearchInput" oninput="filterPlatOrgsTable()" placeholder="Search org name or slug..." class="saas-input text-xs py-1.5 px-3 h-8 w-56 rounded-lg">
+              </div>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                    <th class="py-2.5 px-3 font-semibold">Organization Name</th>
+                    <th class="py-2.5 px-3 font-semibold">Slug / Code</th>
+                    <th class="py-2.5 px-3 font-semibold">Type</th>
+                    <th class="py-2.5 px-3 font-semibold">Plan</th>
+                    <th class="py-2.5 px-3 font-semibold">Facilities</th>
+                    <th class="py-2.5 px-3 font-semibold">Bays</th>
+                    <th class="py-2.5 px-3 font-semibold">Status</th>
+                    <th class="py-2.5 px-3 font-semibold text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="platOrgsTbody" class="divide-y divide-[var(--border-subtle)]">
+                  <tr>
+                    <td colspan="8" class="py-6 text-center text-slate-500">Loading organizations...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 2: Customer Onboarding Enquiries -->
+          <div id="platPanelRequests" class="saas-card p-6 space-y-4 hidden">
+            <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+              <div>
+                <h3 class="text-sm font-bold text-[var(--text-primary)]">Pending Customer Onboarding Enquiries</h3>
+                <p class="text-xs text-[var(--text-muted)]">Prospective parking businesses requesting platform onboarding and subscription provisioning</p>
+              </div>
+              <button onclick="loadPlatformRequests()" class="btn-secondary text-xs py-1.5 px-3">
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                <span>Refresh Enquiries</span>
+              </button>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                    <th class="py-2.5 px-3 font-semibold">Business Name</th>
+                    <th class="py-2.5 px-3 font-semibold">Contact Person</th>
+                    <th class="py-2.5 px-3 font-semibold">Email &amp; Mobile</th>
+                    <th class="py-2.5 px-3 font-semibold">Requested Bays</th>
+                    <th class="py-2.5 px-3 font-semibold">Plan Tier</th>
+                    <th class="py-2.5 px-3 font-semibold">Status</th>
+                    <th class="py-2.5 px-3 font-semibold text-right">Review Action</th>
+                  </tr>
+                </thead>
+                <tbody id="platRequestsTbody" class="divide-y divide-[var(--border-subtle)]">
+                  <tr>
+                    <td colspan="7" class="py-6 text-center text-slate-500">Loading onboarding enquiries...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 3: Subscription Plans -->
+          <div id="platPanelPlans" class="space-y-4 hidden">
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <!-- Starter Plan -->
+              <div class="saas-card p-5 space-y-4 border-t-4 border-t-slate-500">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-bold uppercase tracking-wider text-slate-400">Starter Tier</span>
+                  <span class="text-xs font-mono font-bold text-[var(--text-primary)]">₹1,999/mo</span>
+                </div>
+                <h4 class="text-lg font-bold text-[var(--text-primary)]">Standalone Facility</h4>
+                <p class="text-xs text-[var(--text-muted)]">For small campus or single commercial lot operations</p>
+                <div class="space-y-2 text-xs border-t border-[var(--border-subtle)] pt-3 text-[var(--text-secondary)]">
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>1 Facility</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>Up to 30 Parking Bays</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>3 Terminal Attendants</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>Standard PhonePe / UPI &amp; Razorpay</span></div>
+                </div>
+              </div>
+
+              <!-- Growth Plan -->
+              <div class="saas-card p-5 space-y-4 border-t-4 border-t-blue-500 relative">
+                <div class="absolute -top-2.5 right-4 bg-blue-600 text-white text-[9px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider">Most Popular</div>
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-bold uppercase tracking-wider text-blue-400">Growth Tier</span>
+                  <span class="text-xs font-mono font-bold text-[var(--text-primary)]">₹4,999/mo</span>
+                </div>
+                <h4 class="text-lg font-bold text-[var(--text-primary)]">Multi-Zone Commercial</h4>
+                <p class="text-xs text-[var(--text-muted)]">For malls, metro transit hubs, and university campuses</p>
+                <div class="space-y-2 text-xs border-t border-[var(--border-subtle)] pt-3 text-[var(--text-secondary)]">
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>Up to 3 Facilities</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>Up to 100 Parking Bays</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>10 Terminal Attendants</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>ANPR Plate OCR &amp; Ultrasonic Sensors</span></div>
+                </div>
+              </div>
+
+              <!-- Enterprise Plan -->
+              <div class="saas-card p-5 space-y-4 border-t-4 border-t-purple-500">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-bold uppercase tracking-wider text-purple-400">Enterprise Tier</span>
+                  <span class="text-xs font-mono font-bold text-[var(--text-primary)]">₹14,999/mo</span>
+                </div>
+                <h4 class="text-lg font-bold text-[var(--text-primary)]">City-Wide Fleet</h4>
+                <p class="text-xs text-[var(--text-muted)]">For municipal corporations and multi-facility parking networks</p>
+                <div class="space-y-2 text-xs border-t border-[var(--border-subtle)] pt-3 text-[var(--text-secondary)]">
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>Unlimited Facilities</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>500+ Parking Bays</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>Unlimited Attendants &amp; Shifts</span></div>
+                  <div class="flex items-center space-x-2"><i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400"></i><span>Custom Tariffs &amp; Audit Retention</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 4: Platform Audit Logs -->
+          <div id="platPanelAudit" class="saas-card p-6 space-y-4 hidden">
+            <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+              <div>
+                <h3 class="text-sm font-bold text-[var(--text-primary)]">Platform Governance Audit Trail</h3>
+                <p class="text-xs text-[var(--text-muted)]">Immutable log of organization lifecycle events, security activations, and quota modifications</p>
+              </div>
+              <button onclick="loadPlatformAuditLogs()" class="btn-secondary text-xs py-1.5 px-3">
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                <span>Refresh Logs</span>
+              </button>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                    <th class="py-2.5 px-3 font-semibold">Timestamp</th>
+                    <th class="py-2.5 px-3 font-semibold">Actor / User</th>
+                    <th class="py-2.5 px-3 font-semibold">Organization</th>
+                    <th class="py-2.5 px-3 font-semibold">Action</th>
+                    <th class="py-2.5 px-3 font-semibold">IP Address</th>
+                    <th class="py-2.5 px-3 font-semibold">Metadata &amp; Scope</th>
+                  </tr>
+                </thead>
+                <tbody id="platAuditTbody" class="divide-y divide-[var(--border-subtle)]">
+                  <tr>
+                    <td colspan="6" class="py-6 text-center text-slate-500">Loading audit trail...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+        </section>
+
+
+        <!-- ================================================================== -->
+        <!-- VIEW: ORGANIZATION ADMIN DASHBOARD (#org-dashboard)                -->
+        <!-- ================================================================== -->
+        <section id="view-org-dashboard" class="view-panel hidden space-y-6">
+          
+          <!-- Org Header Banner -->
+          <div class="saas-card p-6 relative overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-4 border-l-4 border-l-emerald-500">
+            <div class="space-y-1.5 z-10">
+              <div class="flex items-center space-x-2">
+                <span id="orgAdminPlanBadge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 uppercase tracking-wider">Growth Tier</span>
+                <span class="text-xs text-[var(--text-muted)]">• Organization Administration</span>
+              </div>
+              <h2 id="orgAdminOrgName" class="text-2xl font-bold text-[var(--text-primary)] tracking-tight">
+                Organization Dashboard
+              </h2>
+              <p class="text-xs text-[var(--text-muted)]">
+                Manage facilities, configure bays, invite attendants &amp; monitor real-time parking occupancy
+              </p>
+            </div>
+
+            <!-- Quota Utilization Mini Meters -->
+            <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 z-10">
+              <div class="p-3 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-xs space-y-1 min-w-[130px]">
+                <div class="flex justify-between text-[11px]">
+                  <span class="text-[var(--text-muted)]">Facilities</span>
+                  <span id="orgQuotaFacilitiesText" class="font-bold text-[var(--text-primary)]">1 / 3</span>
+                </div>
+                <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+                  <div id="orgQuotaFacilitiesBar" class="bg-blue-500 h-full rounded-full" style="width: 33%"></div>
+                </div>
+              </div>
+
+              <div class="p-3 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-xs space-y-1 min-w-[130px]">
+                <div class="flex justify-between text-[11px]">
+                  <span class="text-[var(--text-muted)]">Bays Quota</span>
+                  <span id="orgQuotaBaysText" class="font-bold text-[var(--text-primary)]">28 / 100</span>
+                </div>
+                <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+                  <div id="orgQuotaBaysBar" class="bg-emerald-500 h-full rounded-full" style="width: 28%"></div>
+                </div>
+              </div>
+
+              <div class="p-3 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-xs space-y-1 min-w-[130px]">
+                <div class="flex justify-between text-[11px]">
+                  <span class="text-[var(--text-muted)]">Attendants</span>
+                  <span id="orgQuotaAttendantsText" class="font-bold text-[var(--text-primary)]">2 / 10</span>
+                </div>
+                <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+                  <div id="orgQuotaAttendantsBar" class="bg-purple-500 h-full rounded-full" style="width: 20%"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Organization Operational KPIs -->
+          <div class="grid grid-cols-2 md:grid-cols-5 gap-3.5">
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Facilities</span>
+                <div class="metric-icon-box bg-blue-500/10 text-blue-400">
+                  <i data-lucide="map-pin" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-[var(--text-primary)] font-mono" id="orgMetricFacilities">1</div>
+              <span class="text-[10px] text-blue-400 font-medium">Active locations</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">4W Bays</span>
+                <div class="metric-icon-box bg-indigo-500/10 text-indigo-400">
+                  <i data-lucide="car" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-[var(--text-primary)] font-mono" id="orgMetric4WBays">16</div>
+              <span class="text-[10px] text-[var(--text-secondary)]">Cars &amp; SUVs</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">2W Bays</span>
+                <div class="metric-icon-box bg-emerald-500/10 text-emerald-400">
+                  <i data-lucide="bike" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-emerald-400 font-mono" id="orgMetric2WBays">12</div>
+              <span class="text-[10px] text-[var(--text-secondary)]">Two-wheelers</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Occupancy</span>
+                <div class="metric-icon-box bg-amber-500/10 text-amber-400">
+                  <i data-lucide="activity" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-amber-400 font-mono" id="orgMetricOccupancyPct">4%</div>
+              <span class="text-[10px] text-amber-400 font-medium">Live capacity load</span>
+            </div>
+
+            <div class="metric-card">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">Today's Revenue</span>
+                <div class="metric-icon-box bg-purple-500/10 text-purple-400">
+                  <i data-lucide="indian-rupee" class="w-4 h-4"></i>
+                </div>
+              </div>
+              <div class="text-2xl font-extrabold text-[var(--text-primary)] font-mono" id="orgMetricTodayRevenue">₹0</div>
+              <span class="text-[10px] text-purple-400 font-medium">Settled collections</span>
+            </div>
+          </div>
+
+          <!-- Organization Sub-Navigation Tabs -->
+          <div class="flex items-center space-x-2 border-b border-[var(--border-subtle)] pb-2 text-xs font-semibold">
+            <button id="orgTabBtnFacilities" onclick="switchOrgTab('facilities')" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white transition flex items-center space-x-1.5">
+              <i data-lucide="map-pin" class="w-3.5 h-3.5"></i>
+              <span>Facilities</span>
+            </button>
+            <button id="orgTabBtnBays" onclick="switchOrgTab('bays')" class="px-3.5 py-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition flex items-center space-x-1.5">
+              <i data-lucide="layers" class="w-3.5 h-3.5 text-blue-400"></i>
+              <span>Parking Bays</span>
+            </button>
+            <button id="orgTabBtnAttendants" onclick="switchOrgTab('attendants')" class="px-3.5 py-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition flex items-center space-x-1.5">
+              <i data-lucide="users" class="w-3.5 h-3.5 text-indigo-400"></i>
+              <span>Staff &amp; Attendants</span>
+            </button>
+          </div>
+
+          <!-- TAB 1: Facilities Management -->
+          <div id="orgPanelFacilities" class="saas-card p-6 space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+              <div>
+                <h3 class="text-sm font-bold text-[var(--text-primary)]">Parking Facilities</h3>
+                <p class="text-xs text-[var(--text-muted)]">Locations, campus gates, and zoned parking lots belonging to your organization</p>
+              </div>
+              <button onclick="openAddFacilityModal()" class="btn-primary text-xs py-2 px-3.5">
+                <i data-lucide="plus-circle" class="w-4 h-4"></i>
+                <span>+ Add Facility</span>
+              </button>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                    <th class="py-2.5 px-3 font-semibold">Facility Name</th>
+                    <th class="py-2.5 px-3 font-semibold">Code</th>
+                    <th class="py-2.5 px-3 font-semibold">Address / Location</th>
+                    <th class="py-2.5 px-3 font-semibold">Capacity</th>
+                    <th class="py-2.5 px-3 font-semibold">Occupied</th>
+                    <th class="py-2.5 px-3 font-semibold">Status</th>
+                  </tr>
+                </thead>
+                <tbody id="orgFacilitiesTbody" class="divide-y divide-[var(--border-subtle)]">
+                  <tr>
+                    <td colspan="6" class="py-6 text-center text-slate-500">Loading facilities...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 2: Bays Management -->
+          <div id="orgPanelBays" class="saas-card p-6 space-y-4 hidden">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+              <div>
+                <h3 class="text-sm font-bold text-[var(--text-primary)]">Parking Bays Configuration</h3>
+                <p class="text-xs text-[var(--text-muted)]">Provision, reclassify or safely archive individual parking bays</p>
+              </div>
+              <div class="flex items-center space-x-2">
+                <select id="orgBayCategoryFilter" onchange="filterOrgBaysTable()" class="saas-input text-xs py-1.5 px-3 h-8 w-32 rounded-lg">
+                  <option value="ALL">All Categories</option>
+                  <option value="4W">4-Wheeler (4W)</option>
+                  <option value="2W">2-Wheeler (2W)</option>
+                  <option value="EV">EV Bays</option>
+                </select>
+                <button onclick="openBulkAddBaysModal()" class="btn-primary text-xs py-2 px-3.5">
+                  <i data-lucide="plus" class="w-4 h-4"></i>
+                  <span>+ Bulk Add Bays</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                    <th class="py-2.5 px-3 font-semibold">Bay Identifier</th>
+                    <th class="py-2.5 px-3 font-semibold">Category</th>
+                    <th class="py-2.5 px-3 font-semibold">Zone</th>
+                    <th class="py-2.5 px-3 font-semibold">Bay Type</th>
+                    <th class="py-2.5 px-3 font-semibold">Status</th>
+                    <th class="py-2.5 px-3 font-semibold text-right">Archival Action</th>
+                  </tr>
+                </thead>
+                <tbody id="orgBaysTbody" class="divide-y divide-[var(--border-subtle)]">
+                  <tr>
+                    <td colspan="6" class="py-6 text-center text-slate-500">Loading parking bays...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 3: Staff & Attendants -->
+          <div id="orgPanelAttendants" class="saas-card p-6 space-y-4 hidden">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+              <div>
+                <h3 class="text-sm font-bold text-[var(--text-primary)]">Organization Attendants &amp; Staff</h3>
+                <p class="text-xs text-[var(--text-muted)]">Terminal gate operators and attendants assigned to your facilities</p>
+              </div>
+              <button onclick="openInviteAttendantModal()" class="btn-primary text-xs py-2 px-3.5">
+                <i data-lucide="user-plus" class="w-4 h-4"></i>
+                <span>+ Invite Attendant</span>
+              </button>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                    <th class="py-2.5 px-3 font-semibold">Attendant Name</th>
+                    <th class="py-2.5 px-3 font-semibold">Operator ID</th>
+                    <th class="py-2.5 px-3 font-semibold">Email</th>
+                    <th class="py-2.5 px-3 font-semibold">Assigned Facility</th>
+                    <th class="py-2.5 px-3 font-semibold">Gate &amp; Shift</th>
+                    <th class="py-2.5 px-3 font-semibold">Status</th>
+                  </tr>
+                </thead>
+                <tbody id="orgAttendantsTbody" class="divide-y divide-[var(--border-subtle)]">
+                  <tr>
+                    <td colspan="6" class="py-6 text-center text-slate-500">Loading attendants...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+        </section>
+
 
         <!-- ================================================================== -->
         <!-- VIEW 1: HERO DASHBOARD (#dashboard)                                -->
@@ -1076,9 +1758,9 @@
                   <!-- Dynamic UPI QR Display Box -->
                   <div id="upiQrBox" class="p-3 rounded-xl bg-slate-950 border border-slate-800 flex flex-col items-center justify-center space-y-2">
                     <div id="upiQrCodeContainer" class="w-40 h-40 bg-white p-1 rounded-lg flex items-center justify-center overflow-hidden">
-                      <!-- Injected via app.js -->
+                      <img src="/images/phonepe-qr.png" alt="PhonePe UPI QR" class="w-full h-full object-contain rounded">
                     </div>
-                    <span class="text-[10px] text-slate-400 font-mono">Scan with PhonePe</span>
+                    <span class="text-[10px] text-slate-400 font-mono">Scan via GPay, PhonePe, or Paytm</span>
                   </div>
 
                   <button type="button" id="btnConfirmExitPayment" class="btn-success w-full py-3 text-sm font-bold shadow-lg">
@@ -1653,6 +2335,346 @@
         <div class="flex justify-end space-x-2 pt-2">
           <button onclick="closePaymentDiagnosticModal()" class="btn-secondary text-xs py-2 px-4">Dismiss</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================== -->
+  <!-- MULTI-TENANT SAAS MODALS                                                 -->
+  <!-- ======================================================================== -->
+
+  <!-- MODAL: CREATE ORGANIZATION (PLATFORM SUPER ADMIN) -->
+  <div id="modalCreateOrg" class="modal-backdrop">
+    <div class="modal-card max-w-lg">
+      <div class="p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+          <div class="flex items-center space-x-2">
+            <div class="w-8 h-8 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center">
+              <i data-lucide="building-2" class="w-4 h-4"></i>
+            </div>
+            <h3 class="font-bold text-sm text-[var(--text-primary)]">Onboard New Customer Organization</h3>
+          </div>
+          <button onclick="closeCreateOrgModal()" class="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <form id="formCreateOrg" class="space-y-3" onsubmit="event.preventDefault(); handleCreateOrgSubmit();">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Organization Name *</label>
+              <input type="text" id="newOrgName" required placeholder="Phoenix City Mall" class="saas-input text-xs">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Slug / Identifier *</label>
+              <input type="text" id="newOrgSlug" required placeholder="phoenix-mall" class="saas-input text-xs font-mono">
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Business Type</label>
+              <select id="newOrgType" class="saas-input text-xs">
+                <option value="COMMERCIAL">Commercial Lot</option>
+                <option value="MALL">Shopping Mall</option>
+                <option value="CAMPUS">University Campus</option>
+                <option value="HOSPITAL">Hospital</option>
+                <option value="TRANSIT">Railway / Metro</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Subscription Tier</label>
+              <select id="newOrgPlan" class="saas-input text-xs">
+                <option value="growth">Growth (100 Bays, 3 Facilities)</option>
+                <option value="starter">Starter (30 Bays, 1 Facility)</option>
+                <option value="enterprise">Enterprise (500+ Bays)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Admin Email *</label>
+              <input type="email" id="newOrgEmail" required placeholder="admin@phoenixmall.in" class="saas-input text-xs">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Contact Phone</label>
+              <input type="tel" id="newOrgPhone" placeholder="+91 98765 00000" class="saas-input text-xs">
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Facility Address / City</label>
+            <input type="text" id="newOrgAddress" placeholder="Viman Nagar, Pune" class="saas-input text-xs">
+          </div>
+
+          <div class="flex justify-end space-x-2 pt-2 border-t border-[var(--border-subtle)]">
+            <button type="button" onclick="closeCreateOrgModal()" class="btn-secondary text-xs">Cancel</button>
+            <button type="submit" class="btn-primary text-xs">Create Organization &amp; Generate Invite</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD FACILITY (ORG ADMIN) -->
+  <div id="modalAddFacility" class="modal-backdrop">
+    <div class="modal-card max-w-md">
+      <div class="p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+          <div class="flex items-center space-x-2">
+            <div class="w-8 h-8 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center">
+              <i data-lucide="map-pin" class="w-4 h-4"></i>
+            </div>
+            <h3 class="font-bold text-sm text-[var(--text-primary)]">Add Parking Facility</h3>
+          </div>
+          <button onclick="closeAddFacilityModal()" class="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <form id="formAddFacility" class="space-y-3" onsubmit="event.preventDefault(); handleCreateFacilitySubmit();">
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Facility Name *</label>
+            <input type="text" id="newFacName" required placeholder="North Gate Parking Plaza" class="saas-input text-xs">
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Facility Code *</label>
+              <input type="text" id="newFacCode" required placeholder="FAC-NORTH" class="saas-input text-xs font-mono uppercase">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Initial Capacity</label>
+              <input type="number" id="newFacCapacity" min="1" value="30" class="saas-input text-xs">
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Address / Landmark</label>
+            <input type="text" id="newFacAddress" placeholder="Gate 4, Main Highway Road" class="saas-input text-xs">
+          </div>
+
+          <div class="flex justify-end space-x-2 pt-2 border-t border-[var(--border-subtle)]">
+            <button type="button" onclick="closeAddFacilityModal()" class="btn-secondary text-xs">Cancel</button>
+            <button type="submit" class="btn-primary text-xs">Add Facility</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: BULK ADD BAYS (ORG ADMIN) -->
+  <div id="modalBulkAddBays" class="modal-backdrop">
+    <div class="modal-card max-w-md">
+      <div class="p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+          <div class="flex items-center space-x-2">
+            <div class="w-8 h-8 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center">
+              <i data-lucide="layers" class="w-4 h-4"></i>
+            </div>
+            <h3 class="font-bold text-sm text-[var(--text-primary)]">Bulk Provision Parking Bays</h3>
+          </div>
+          <button onclick="closeBulkAddBaysModal()" class="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <form id="formBulkAddBays" class="space-y-3" onsubmit="event.preventDefault(); handleBulkAddBaysSubmit();">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Identifier Prefix *</label>
+              <input type="text" id="bulkBayPrefix" required placeholder="4W-" value="4W-" class="saas-input text-xs font-mono uppercase">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Vehicle Category *</label>
+              <select id="bulkBayCategory" class="saas-input text-xs">
+                <option value="4W">Four-Wheeler (4W)</option>
+                <option value="2W">Two-Wheeler (2W)</option>
+                <option value="EV">Electric Vehicle (EV)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Start Number *</label>
+              <input type="number" id="bulkBayStartNum" min="1" value="1" class="saas-input text-xs">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Quantity (Count) *</label>
+              <input type="number" id="bulkBayCount" min="1" max="100" value="10" class="saas-input text-xs">
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Facility Target</label>
+            <select id="bulkBayFacilitySelect" class="saas-input text-xs">
+              <option value="">-- Main Facility --</option>
+            </select>
+          </div>
+
+          <div class="flex justify-end space-x-2 pt-2 border-t border-[var(--border-subtle)]">
+            <button type="button" onclick="closeBulkAddBaysModal()" class="btn-secondary text-xs">Cancel</button>
+            <button type="submit" class="btn-primary text-xs">Generate Bays</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: INVITE ATTENDANT (ORG ADMIN) -->
+  <div id="modalInviteAttendant" class="modal-backdrop">
+    <div class="modal-card max-w-md">
+      <div class="p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+          <div class="flex items-center space-x-2">
+            <div class="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
+              <i data-lucide="user-plus" class="w-4 h-4"></i>
+            </div>
+            <h3 class="font-bold text-sm text-[var(--text-primary)]">Invite Gate Attendant</h3>
+          </div>
+          <button onclick="closeInviteAttendantModal()" class="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <form id="formInviteAttendant" class="space-y-3" onsubmit="event.preventDefault(); handleInviteAttendantSubmit();">
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Attendant Full Name *</label>
+            <input type="text" id="inviteAttendantName" required placeholder="Sanjay Verma" class="saas-input text-xs">
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Attendant Email *</label>
+            <input type="email" id="inviteAttendantEmail" required placeholder="sanjay.attendant@epark.in" class="saas-input text-xs">
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Gate Assignment</label>
+              <input type="text" id="inviteAttendantGate" placeholder="Gate 1" value="Gate 1" class="saas-input text-xs">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Shift</label>
+              <select id="inviteAttendantShift" class="saas-input text-xs">
+                <option value="MORNING">Morning (06:00 - 14:00)</option>
+                <option value="EVENING">Evening (14:00 - 22:00)</option>
+                <option value="NIGHT">Night (22:00 - 06:00)</option>
+                <option value="GENERAL">General Shift</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="flex justify-end space-x-2 pt-2 border-t border-[var(--border-subtle)]">
+            <button type="button" onclick="closeInviteAttendantModal()" class="btn-secondary text-xs">Cancel</button>
+            <button type="submit" class="btn-primary text-xs">Generate Single-Use Invite</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: INVITATION RESULT / LINK DISPLAY -->
+  <div id="modalInviteResult" class="modal-backdrop">
+    <div class="modal-card max-w-md">
+      <div class="p-6 space-y-4 text-center">
+        <div class="w-12 h-12 rounded-2xl bg-emerald-500/10 text-emerald-400 mx-auto flex items-center justify-center">
+          <i data-lucide="check-circle-2" class="w-7 h-7"></i>
+        </div>
+        <div>
+          <h3 class="text-base font-bold text-[var(--text-primary)]">Invitation Link Generated</h3>
+          <p class="text-xs text-[var(--text-muted)] mt-1">Share this single-use link with the user to let them set their password securely</p>
+        </div>
+
+        <div class="p-3 rounded-xl bg-slate-900 border border-slate-800 text-left space-y-1.5">
+          <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Invitation Link</span>
+          <div class="flex items-center space-x-2">
+            <input type="text" id="inviteResultLink" readonly class="saas-input text-xs font-mono py-1.5 px-2 bg-slate-950 flex-1">
+            <button type="button" id="btnCopyInviteLink" onclick="copyInviteResultLink()" class="btn-primary text-xs py-1.5 px-3">
+              Copy
+            </button>
+          </div>
+        </div>
+
+        <div class="pt-2">
+          <button type="button" onclick="closeInviteResultModal()" class="btn-secondary text-xs px-6 py-2">
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: FORGOT PASSWORD -->
+  <div id="modalForgotPassword" class="modal-backdrop">
+    <div class="modal-card max-w-md">
+      <div class="p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+          <div class="flex items-center space-x-2">
+            <div class="w-8 h-8 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center">
+              <i data-lucide="key" class="w-4 h-4"></i>
+            </div>
+            <h3 class="font-bold text-sm text-[var(--text-primary)]">Reset Password</h3>
+          </div>
+          <button onclick="closeForgotPasswordModal()" class="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <form id="formForgotPassword" class="space-y-3" onsubmit="event.preventDefault(); handleForgotPasswordSubmit();">
+          <p class="text-xs text-[var(--text-muted)]">Enter your username or email address. We will generate a secure password reset challenge.</p>
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Email or Username *</label>
+            <input type="text" id="forgotEmailOrUser" required placeholder="admin or email@domain.com" class="saas-input text-xs">
+          </div>
+
+          <div class="flex justify-end space-x-2 pt-2 border-t border-[var(--border-subtle)]">
+            <button type="button" onclick="closeForgotPasswordModal()" class="btn-secondary text-xs">Cancel</button>
+            <button type="submit" class="btn-primary text-xs">Send Reset Link</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: RESET PASSWORD (CONFIRM) -->
+  <div id="modalResetPassword" class="modal-backdrop">
+    <div class="modal-card max-w-md">
+      <div class="p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+          <div class="flex items-center space-x-2">
+            <div class="w-8 h-8 rounded-lg bg-amber-500/10 text-amber-400 flex items-center justify-center">
+              <i data-lucide="lock" class="w-4 h-4"></i>
+            </div>
+            <h3 class="font-bold text-sm text-[var(--text-primary)]">Set New Password</h3>
+          </div>
+          <button onclick="closeResetPasswordModal()" class="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <form id="formResetPassword" class="space-y-3" onsubmit="event.preventDefault(); handleResetPasswordSubmit();">
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Reset Token *</label>
+            <input type="text" id="resetTokenInput" required placeholder="rst_abc123..." class="saas-input text-xs font-mono">
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">New Password *</label>
+            <input type="password" id="resetNewPassword" required placeholder="At least 8 chars" class="saas-input text-xs">
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-[var(--text-secondary)] mb-1">Confirm New Password *</label>
+            <input type="password" id="resetConfirmPassword" required placeholder="Repeat new password" class="saas-input text-xs">
+          </div>
+
+          <div class="flex justify-end space-x-2 pt-2 border-t border-[var(--border-subtle)]">
+            <button type="button" onclick="closeResetPasswordModal()" class="btn-secondary text-xs">Cancel</button>
+            <button type="submit" class="btn-primary text-xs">Update Password</button>
+          </div>
+        </form>
       </div>
     </div>
   </div>

@@ -375,7 +375,11 @@ const REQUIRED_PG_SCHEMA = {
   tables: [
     'vehicles', 'slots', 'sessions', 'evidence', 'payments',
     'notifications', 'audit_events', 'tariff_configs',
-    'driver_contacts', 'otp_verifications', 'outbox_events'
+    'driver_contacts', 'otp_verifications', 'outbox_events',
+    'organizations', 'subscription_plans', 'subscriptions',
+    'facilities', 'zones', 'parking_bays', 'users',
+    'user_facility_assignments', 'invitations', 'auth_sessions',
+    'password_reset_tokens', 'customer_onboarding_requests'
   ],
   criticalColumns: {
     vehicles: {
@@ -473,6 +477,90 @@ const REQUIRED_PG_SCHEMA = {
       payload: 'text',
       status: 'character varying',
       created_at: 'timestamp with time zone'
+    },
+    organizations: {
+      id: 'character varying',
+      name: 'character varying',
+      slug: 'character varying',
+      status: 'character varying',
+      created_at: 'timestamp with time zone'
+    },
+    subscription_plans: {
+      id: 'character varying',
+      name: 'character varying',
+      code: 'character varying',
+      max_facilities: 'integer',
+      max_bays: 'integer'
+    },
+    subscriptions: {
+      id: 'character varying',
+      organization_id: 'character varying',
+      plan_id: 'character varying',
+      status: 'character varying'
+    },
+    facilities: {
+      id: 'character varying',
+      organization_id: 'character varying',
+      name: 'character varying',
+      code: 'character varying',
+      is_active: 'integer'
+    },
+    zones: {
+      id: 'character varying',
+      facility_id: 'character varying',
+      organization_id: 'character varying',
+      name: 'character varying',
+      code: 'character varying'
+    },
+    parking_bays: {
+      id: 'character varying',
+      bay_number: 'character varying',
+      facility_id: 'character varying',
+      organization_id: 'character varying',
+      category: 'character varying',
+      status: 'character varying'
+    },
+    users: {
+      id: 'character varying',
+      email: 'character varying',
+      username: 'character varying',
+      password_hash: 'character varying',
+      role: 'character varying',
+      status: 'character varying'
+    },
+    user_facility_assignments: {
+      id: 'character varying',
+      user_id: 'character varying',
+      facility_id: 'character varying',
+      organization_id: 'character varying'
+    },
+    invitations: {
+      id: 'character varying',
+      organization_id: 'character varying',
+      email: 'character varying',
+      role: 'character varying',
+      token_hash: 'character varying',
+      status: 'character varying'
+    },
+    auth_sessions: {
+      id: 'character varying',
+      user_id: 'character varying',
+      token_hash: 'character varying',
+      role: 'character varying',
+      expires_at: 'timestamp with time zone'
+    },
+    password_reset_tokens: {
+      id: 'character varying',
+      user_id: 'character varying',
+      token_hash: 'character varying',
+      expires_at: 'timestamp with time zone'
+    },
+    customer_onboarding_requests: {
+      id: 'character varying',
+      business_name: 'character varying',
+      owner_name: 'character varying',
+      contact_email: 'character varying',
+      status: 'character varying'
     }
   },
   foreignKeys: [
@@ -480,7 +568,17 @@ const REQUIRED_PG_SCHEMA = {
     { table: 'sessions', column: 'slot_id', foreignTable: 'slots', foreignColumn: 'slot_id' },
     { table: 'sessions', column: 'contact_id', foreignTable: 'driver_contacts', foreignColumn: 'contact_id' },
     { table: 'evidence', column: 'session_id', foreignTable: 'sessions', foreignColumn: 'session_id' },
-    { table: 'payments', column: 'session_id', foreignTable: 'sessions', foreignColumn: 'session_id' }
+    { table: 'payments', column: 'session_id', foreignTable: 'sessions', foreignColumn: 'session_id' },
+    { table: 'facilities', column: 'organization_id', foreignTable: 'organizations', foreignColumn: 'id' },
+    { table: 'zones', column: 'facility_id', foreignTable: 'facilities', foreignColumn: 'id' },
+    { table: 'parking_bays', column: 'facility_id', foreignTable: 'facilities', foreignColumn: 'id' },
+    { table: 'subscriptions', column: 'organization_id', foreignTable: 'organizations', foreignColumn: 'id' },
+    { table: 'subscriptions', column: 'plan_id', foreignTable: 'subscription_plans', foreignColumn: 'id' },
+    { table: 'user_facility_assignments', column: 'user_id', foreignTable: 'users', foreignColumn: 'id' },
+    { table: 'user_facility_assignments', column: 'facility_id', foreignTable: 'facilities', foreignColumn: 'id' },
+    { table: 'invitations', column: 'organization_id', foreignTable: 'organizations', foreignColumn: 'id' },
+    { table: 'auth_sessions', column: 'user_id', foreignTable: 'users', foreignColumn: 'id' },
+    { table: 'password_reset_tokens', column: 'user_id', foreignTable: 'users', foreignColumn: 'id' }
   ],
   indexes: [
     'idx_sessions_vehicle',
@@ -492,7 +590,18 @@ const REQUIRED_PG_SCHEMA = {
     'idx_contacts_email',
     'idx_otp_destination',
     'idx_outbox_status',
-    'idx_sessions_contact'
+    'idx_sessions_contact',
+    'idx_org_status',
+    'idx_facilities_org',
+    'idx_zones_facility',
+    'idx_bays_facility',
+    'idx_bays_org',
+    'idx_users_org',
+    'idx_users_role',
+    'idx_invitations_token',
+    'idx_sessions_token',
+    'idx_sessions_org',
+    'idx_payments_org'
   ]
 };
 
@@ -627,6 +736,11 @@ async function initializeDatabase() {
       if (fs.existsSync(migration2)) {
         const ddl2 = fs.readFileSync(migration2, 'utf8');
         await db.exec(ddl2);
+      }
+      const migration3 = path.join(__dirname, 'migrations', '003_multi_tenant_saas.sql');
+      if (fs.existsSync(migration3)) {
+        const ddl3 = fs.readFileSync(migration3, 'utf8');
+        await db.exec(ddl3);
       }
       logger.info('[PostgreSQL] Migration DDL applied successfully.');
     } else {
@@ -804,6 +918,181 @@ async function initializeDatabase() {
         config_value TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS organizations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT UNIQUE NOT NULL,
+        business_type TEXT DEFAULT 'COMMERCIAL',
+        owner_name TEXT,
+        contact_email TEXT NOT NULL,
+        phone TEXT,
+        address TEXT,
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS subscription_plans (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        code TEXT UNIQUE NOT NULL,
+        max_facilities INTEGER NOT NULL DEFAULT 1,
+        max_bays INTEGER NOT NULL DEFAULT 50,
+        max_attendants INTEGER NOT NULL DEFAULT 5,
+        monthly_price_inr REAL DEFAULT 0,
+        features_json TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS subscriptions (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        plan_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        facility_limit INTEGER NOT NULL DEFAULT 1,
+        bay_limit INTEGER NOT NULL DEFAULT 50,
+        attendant_limit INTEGER NOT NULL DEFAULT 5,
+        current_period_start TEXT NOT NULL,
+        current_period_end TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (organization_id) REFERENCES organizations(id),
+        FOREIGN KEY (plan_id) REFERENCES subscription_plans(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS facilities (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        code TEXT NOT NULL,
+        address TEXT,
+        total_capacity INTEGER DEFAULT 0,
+        is_active INTEGER DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (organization_id) REFERENCES organizations(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS zones (
+        id TEXT PRIMARY KEY,
+        facility_id TEXT NOT NULL,
+        organization_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        code TEXT NOT NULL,
+        category TEXT DEFAULT 'MIXED',
+        is_active INTEGER DEFAULT 1,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (facility_id) REFERENCES facilities(id),
+        FOREIGN KEY (organization_id) REFERENCES organizations(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS parking_bays (
+        id TEXT PRIMARY KEY,
+        bay_number TEXT NOT NULL,
+        zone_id TEXT,
+        facility_id TEXT NOT NULL,
+        organization_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        bay_type TEXT DEFAULT 'STANDARD',
+        status TEXT DEFAULT 'VACANT',
+        is_active INTEGER DEFAULT 1,
+        is_archived INTEGER DEFAULT 0,
+        hardware_esp32_id TEXT,
+        sensor_status TEXT DEFAULT 'ONLINE',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (zone_id) REFERENCES zones(id),
+        FOREIGN KEY (facility_id) REFERENCES facilities(id),
+        FOREIGN KEY (organization_id) REFERENCES organizations(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT,
+        email TEXT UNIQUE NOT NULL,
+        username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        phone TEXT,
+        role TEXT NOT NULL,
+        status TEXT DEFAULT 'ACTIVE',
+        failed_login_attempts INTEGER DEFAULT 0,
+        locked_until TEXT,
+        created_at TEXT NOT NULL,
+        last_login_at TEXT,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (organization_id) REFERENCES organizations(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_facility_assignments (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        facility_id TEXT NOT NULL,
+        organization_id TEXT NOT NULL,
+        gate_name TEXT DEFAULT 'Gate 1 (Main Inbound)',
+        shift_label TEXT DEFAULT 'General Shift',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id),
+        FOREIGN KEY (facility_id) REFERENCES facilities(id),
+        FOREIGN KEY (organization_id) REFERENCES organizations(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS invitations (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        facility_id TEXT,
+        email TEXT NOT NULL,
+        role TEXT NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL,
+        expires_at TEXT NOT NULL,
+        status TEXT DEFAULT 'PENDING',
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (organization_id) REFERENCES organizations(id),
+        FOREIGN KEY (facility_id) REFERENCES facilities(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL,
+        organization_id TEXT,
+        role TEXT NOT NULL,
+        ip_address TEXT,
+        user_agent TEXT,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS customer_onboarding_requests (
+        id TEXT PRIMARY KEY,
+        business_name TEXT NOT NULL,
+        business_type TEXT DEFAULT 'COMMERCIAL',
+        owner_name TEXT NOT NULL,
+        contact_email TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        business_address TEXT,
+        requirements_json TEXT,
+        plan_code TEXT DEFAULT 'GROWTH',
+        status TEXT DEFAULT 'PENDING',
+        approved_organization_id TEXT,
+        notes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Ensure columns exist on previously created SQLite tables (graceful migration)
@@ -821,15 +1110,27 @@ async function initializeDatabase() {
     addColumnSafe('sessions', 'parking_zone TEXT');
     addColumnSafe('sessions', 'parking_bay TEXT');
     addColumnSafe('sessions', 'verification_status TEXT DEFAULT "UNVERIFIED"');
+    addColumnSafe('sessions', 'organization_id TEXT');
+    addColumnSafe('sessions', 'facility_id TEXT');
+    addColumnSafe('sessions', 'bay_id TEXT');
     addColumnSafe('evidence', 'gcs_bucket TEXT');
     addColumnSafe('evidence', 'gcs_object_path TEXT');
     addColumnSafe('evidence', 'gcs_upload_status TEXT DEFAULT "PENDING"');
     addColumnSafe('evidence', 'cropped_image_path TEXT');
+    addColumnSafe('evidence', 'organization_id TEXT');
+    addColumnSafe('payments', 'organization_id TEXT');
+    addColumnSafe('payments', 'facility_id TEXT');
+    addColumnSafe('tariff_configs', 'organization_id TEXT');
+    addColumnSafe('tariff_configs', 'facility_id TEXT');
     addColumnSafe('notifications', 'channel TEXT DEFAULT "SMS"');
     addColumnSafe('notifications', 'recipient_email TEXT');
     addColumnSafe('notifications', 'email_subject TEXT');
     addColumnSafe('notifications', 'provider_message_id TEXT');
     addColumnSafe('notifications', 'updated_at TEXT');
+    addColumnSafe('notifications', 'organization_id TEXT');
+    addColumnSafe('outbox_events', 'organization_id TEXT');
+    addColumnSafe('audit_events', 'organization_id TEXT');
+    addColumnSafe('audit_events', 'actor_role TEXT');
   }
 
   // Seed default slots if not already populated
@@ -902,6 +1203,138 @@ async function initializeDatabase() {
        VALUES (?, ?, ?)
        ON CONFLICT (config_key) DO NOTHING`,
       'active_tariff', JSON.stringify(DEFAULT_TARIFF), new Date().toISOString()
+    );
+  }
+
+  // Seed Subscription Plans
+  const planCountRow = await db.get('SELECT COUNT(*) as count FROM subscription_plans');
+  if (!planCountRow || parseInt(planCountRow.count, 10) === 0) {
+    const nowIso = new Date().toISOString();
+    await db.run(
+      `INSERT INTO subscription_plans (id, name, code, max_facilities, max_bays, max_attendants, monthly_price_inr, features_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'plan_starter', 'Starter Fleet', 'STARTER', 1, 30, 3, 4999.00, '{"hsrp_ocr":true,"upi_qr":true,"analytics":false,"custom_tariffs":false}', nowIso
+    );
+    await db.run(
+      `INSERT INTO subscription_plans (id, name, code, max_facilities, max_bays, max_attendants, monthly_price_inr, features_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'plan_growth', 'Growth Commercial', 'GROWTH', 5, 200, 20, 14999.00, '{"hsrp_ocr":true,"upi_qr":true,"analytics":true,"custom_tariffs":true}', nowIso
+    );
+    await db.run(
+      `INSERT INTO subscription_plans (id, name, code, max_facilities, max_bays, max_attendants, monthly_price_inr, features_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'plan_enterprise', 'Enterprise Municipal', 'ENTERPRISE', 50, 5000, 200, 49999.00, '{"hsrp_ocr":true,"upi_qr":true,"analytics":true,"custom_tariffs":true,"multi_zone":true,"dedicated_support":true}', nowIso
+    );
+  }
+
+  // Seed Default Primary Organization (Campus Parking Authority)
+  const defaultOrg = await db.get('SELECT id FROM organizations WHERE id = ?', 'org_default_campus');
+  if (!defaultOrg) {
+    const nowIso = new Date().toISOString();
+    await db.run(
+      `INSERT INTO organizations (id, name, slug, business_type, owner_name, contact_email, phone, address, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'org_default_campus', 'Campus Parking Authority', 'campus-parking', 'EDUCATIONAL_CAMPUS', 'Campus Administration', 'admin@campusparking.in', '+91 9800000000', 'Gate 1 Administrative Block, Campus Complex', 'ACTIVE', nowIso, nowIso
+    );
+
+    await db.run(
+      `INSERT INTO subscriptions (id, organization_id, plan_id, status, facility_limit, bay_limit, attendant_limit, current_period_start, current_period_end, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'sub_default_campus', 'org_default_campus', 'plan_enterprise', 'ACTIVE', 50, 5000, 200, nowIso, new Date(Date.now() + 365*24*3600*1000).toISOString(), nowIso, nowIso
+    );
+
+    await db.run(
+      `INSERT INTO facilities (id, organization_id, name, code, address, total_capacity, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'fac_default_gate1', 'org_default_campus', 'Main Campus Facility - Gate 1', 'CAMPUS-FAC-01', 'Gate 1 Inbound, Dual-Zone Parking Area', 28, 1, nowIso, nowIso
+    );
+
+    await db.run(
+      `INSERT INTO zones (id, facility_id, organization_id, name, code, category, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'zone_default_2w', 'fac_default_gate1', 'org_default_campus', 'Zone A (Two-Wheelers)', 'ZONE-A', '2W', nowIso
+    );
+    await db.run(
+      `INSERT INTO zones (id, facility_id, organization_id, name, code, category, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'zone_default_4w', 'fac_default_gate1', 'org_default_campus', 'Zone B (Four-Wheelers)', 'ZONE-B', '4W', nowIso
+    );
+  }
+
+  // Seed / Sync Parking Bays from Slots
+  const bayCountRow = await db.get('SELECT COUNT(*) as count FROM parking_bays');
+  if (!bayCountRow || parseInt(bayCountRow.count, 10) === 0) {
+    const allSlots = await db.all('SELECT * FROM slots');
+    for (const s of allSlots) {
+      const zoneId = s.category === '2W' ? 'zone_default_2w' : 'zone_default_4w';
+      await db.run(
+        `INSERT INTO parking_bays (id, bay_number, zone_id, facility_id, organization_id, category, bay_type, status, is_active, is_archived, hardware_esp32_id, sensor_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)
+         ON CONFLICT (id) DO NOTHING`,
+        s.slot_id, s.slot_id, zoneId, 'fac_default_gate1', 'org_default_campus', s.category, 'STANDARD', s.is_occupied === 1 ? 'OCCUPIED' : 'VACANT', s.hardware_esp32_id, s.sensor_status || 'ONLINE', new Date().toISOString(), new Date().toISOString()
+      );
+    }
+  }
+
+  // Backfill existing sessions/payments/tariffs/evidence with default tenant context
+  try {
+    await db.run("UPDATE sessions SET organization_id = 'org_default_campus', facility_id = 'fac_default_gate1', bay_id = slot_id WHERE organization_id IS NULL");
+    await db.run("UPDATE evidence SET organization_id = 'org_default_campus' WHERE organization_id IS NULL");
+    await db.run("UPDATE payments SET organization_id = 'org_default_campus', facility_id = 'fac_default_gate1' WHERE organization_id IS NULL");
+    await db.run("UPDATE tariff_configs SET organization_id = 'org_default_campus', facility_id = 'fac_default_gate1' WHERE organization_id IS NULL");
+    await db.run("UPDATE notifications SET organization_id = 'org_default_campus' WHERE organization_id IS NULL");
+    await db.run("UPDATE outbox_events SET organization_id = 'org_default_campus' WHERE organization_id IS NULL");
+    await db.run("UPDATE audit_events SET organization_id = 'org_default_campus' WHERE organization_id IS NULL");
+  } catch (_) {}
+
+  // Seed Initial Users with scrypt password hashes
+  const superAdmin = await db.get('SELECT id FROM users WHERE role = ?', 'PLATFORM_SUPER_ADMIN');
+  if (!superAdmin) {
+    const nowIso = new Date().toISOString();
+    // Default Super Admin: superadmin / SuperAdmin2026!
+    await db.run(
+      `INSERT INTO users (id, organization_id, email, username, password_hash, full_name, phone, role, status, created_at, updated_at)
+       VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'usr_platform_super_admin', 'superadmin@eparkniyantran.in', 'superadmin', 'scrypt$N=16384,r=8,p=1$f4212b022f540e48fb7e918cb8fa575e$bf2bf3d9bbf567040cba34b5131c52ea790aa4c21af61e8735470e988ec5bf5d95439e29954b15e9952a8b0dae3692057f40f2c1d0fd242129cdf0b6042cd732', 'Platform Super Administrator', '+91 9999999999', 'PLATFORM_SUPER_ADMIN', 'ACTIVE', nowIso, nowIso
+    );
+
+    // Default Org Admin: campus_admin / CampusAdmin2026!
+    await db.run(
+      `INSERT INTO users (id, organization_id, email, username, password_hash, full_name, phone, role, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'usr_campus_admin', 'org_default_campus', 'admin@campusparking.in', 'campus_admin', 'scrypt$N=16384,r=8,p=1$6692c4c08be18e2a2aae5fdfcb99e9f6$895dedde2d487acae532ada7aa1b6ae3e6e134d5edb0f454c2dafdcd84b7aa16ed09f8b77640a1790b14e3ff88469317aa675e0110c04ebc8dc05e85d941a0ca', 'Campus Operations Administrator', '+91 9800000001', 'ORGANIZATION_ADMIN', 'ACTIVE', nowIso, nowIso
+    );
+
+    // Default Attendant: OP-ATTENDANT-01 / Attendant2026!
+    await db.run(
+      `INSERT INTO users (id, organization_id, email, username, password_hash, full_name, phone, role, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'usr_attendant_01', 'org_default_campus', 'attendant@campusparking.in', 'OP-ATTENDANT-01', 'scrypt$N=16384,r=8,p=1$994ffdb2d6cda29fe6c9af9005775038$6f3dd12920ff6633bf128aab92f7a9c590b1ce3dde1ae3d050335f341bfa3303b6d43ef43d175b173052b1fd2f82ed9ddd63ae13fc78eef5db8149dcc73d9281', 'Gate 1 Duty Attendant', '+91 9800000002', 'ATTENDANT', 'ACTIVE', nowIso, nowIso
+    );
+
+    // Facility assignments
+    await db.run(
+      `INSERT INTO user_facility_assignments (id, user_id, facility_id, organization_id, gate_name, shift_label, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'ufa_attendant_01', 'usr_attendant_01', 'fac_default_gate1', 'org_default_campus', 'Gate 1 (Main Inbound)', 'Morning Shift (08:00 - 16:00)', nowIso
+    );
+    await db.run(
+      `INSERT INTO user_facility_assignments (id, user_id, facility_id, organization_id, gate_name, shift_label, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      'ufa_campus_admin', 'usr_campus_admin', 'fac_default_gate1', 'org_default_campus', 'All Gates', 'General Management', nowIso
     );
   }
 }

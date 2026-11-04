@@ -18,8 +18,15 @@ const {
   verifyAdminAuth,
   generateOperatorToken,
   verifyOperatorToken,
-  verifyOperatorAuth
+  verifyOperatorAuth,
+  authenticateRequest,
+  checkRole
 } = require('./security');
+const {
+  handleAuthRoutes,
+  handlePlatformRoutes,
+  handleOrgRoutes
+} = require('./multi_tenant');
 const { db, recordAudit, initPromise } = require('./database');
 const {
   DEFAULT_TARIFF,
@@ -347,76 +354,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ----------------------------------------------------
-    // API: Attendant & Operator Authentication
+    // API: Multi-Tenant SaaS & RBAC Endpoints
     // ----------------------------------------------------
-    if ((pathname === '/api/auth/login' || pathname === '/api/login') && method === 'POST') {
-      const body = await parseRequestBody(req);
-      const username = (body.username || body.operator_id || '').trim();
-      const password = (body.password || '').trim();
-
-      if (!username || !password) {
-        return sendJson(res, 400, { success: false, error: 'Username and password are required' });
-      }
-
-      // Check configured attendant password
-      const isProduction = process.env.NODE_ENV === 'production';
-      const configuredAttendantPass = process.env.ATTENDANT_PASSWORD;
-      const configuredAdminKey = process.env.ADMIN_API_KEY;
-
-      if (isProduction && (!configuredAttendantPass || !configuredAttendantPass.trim())) {
-        logger.error('CRITICAL SECURITY: Attendant login rejected because ATTENDANT_PASSWORD is not configured in production environment.');
-        return sendJson(res, 500, { success: false, error: 'Attendant authentication is not configured in production.' });
-      }
-
-      // Constant-time comparison using fixed 32-byte SHA-256 digests to prevent timing attacks
-      const providedPassHash = crypto.createHash('sha256').update(String(password)).digest();
-
-      let authenticatedRole = null;
-      if (configuredAttendantPass && crypto.timingSafeEqual(
-        providedPassHash,
-        crypto.createHash('sha256').update(String(configuredAttendantPass)).digest()
-      )) {
-        authenticatedRole = 'attendant';
-      } else if (configuredAdminKey && crypto.timingSafeEqual(
-        providedPassHash,
-        crypto.createHash('sha256').update(String(configuredAdminKey)).digest()
-      )) {
-        authenticatedRole = 'admin';
-      } else if (!isProduction && crypto.timingSafeEqual(
-        providedPassHash,
-        crypto.createHash('sha256').update('test-attendant-password-2026').digest()
-      )) {
-        authenticatedRole = 'attendant';
-      }
-
-      if (!authenticatedRole) {
-        logger.warn(`Failed login attempt for operator username: ${username}`);
-        return sendJson(res, 401, { success: false, error: 'Invalid operator credentials' });
-      }
-
-      const token = generateOperatorToken(username, authenticatedRole);
-      logger.info(`Operator [${username}] authenticated successfully. Role: ${authenticatedRole}`);
-
-      return sendJson(res, 200, {
-        success: true,
-        token,
-        operator_id: username,
-        role: authenticatedRole,
-        expires_in: 12 * 3600
-      });
+    if (await handleAuthRoutes(req, res, pathname, method, db, sendJson)) {
+      return;
     }
-
-    if ((pathname === '/api/auth/verify' || pathname === '/api/auth/me') && method === 'GET') {
-      const auth = verifyOperatorAuth(req);
-      if (!auth.authorized) {
-        return sendJson(res, 401, { success: false, error: auth.error });
-      }
-      return sendJson(res, 200, {
-        success: true,
-        operator_id: auth.operatorId,
-        role: auth.role,
-        source: auth.source
-      });
+    if (await handlePlatformRoutes(req, res, pathname, method, db, sendJson)) {
+      return;
+    }
+    if (await handleOrgRoutes(req, res, pathname, method, db, sendJson)) {
+      return;
     }
 
     // ----------------------------------------------------
