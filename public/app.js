@@ -254,30 +254,29 @@ function initSidebar() {
 // --- Global Search (⌘K / Ctrl+K) ---
 function initGlobalSearch() {
   const searchInput = document.getElementById('globalSearchInput');
+  if (!searchInput) return;
 
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
       e.preventDefault();
-      searchInput?.focus();
+      searchInput.focus();
     }
   });
 
-  if (searchInput) {
-    searchInput.addEventListener('input', (e) => {
-      const q = e.target.value.trim().toUpperCase();
-      if (!q) return;
+  searchInput.addEventListener('input', (e) => {
+    const q = e.target.value.trim().toUpperCase();
+    if (!q) return;
 
-      // Filter sessions
-      const matched = state.activeSessions.find(s => 
-        s.vehicle_plate.includes(q) || s.slot_id.includes(q) || s.session_id.includes(q)
-      );
+    // Filter sessions
+    const matched = state.activeSessions.find(s => 
+      s.vehicle_plate.includes(q) || s.slot_id.includes(q) || s.session_id.includes(q)
+    );
 
-      if (matched && e.key === 'Enter') {
-        navigateTo('sessions');
-        showToast('Search Match', `Found vehicle ${matched.vehicle_plate} in bay ${matched.slot_id}`, 'info');
-      }
-    });
-  }
+    if (matched && e.key === 'Enter') {
+      navigateTo('sessions');
+      showToast('Search Match', `Found vehicle ${matched.vehicle_plate} in bay ${matched.slot_id}`, 'info');
+    }
+  });
 }
 
 // --- Exit View Vehicle Search ---
