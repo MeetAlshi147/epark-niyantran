@@ -387,19 +387,58 @@ async function run() {
         throw new Error(`Migration 002 failed and was rolled back: ${err.message}`);
       }
 
+      // Migration 003
+      console.log('\n--> [DDL-3] Applying Migration 003 (Multi-Tenant SaaS Architecture DDL)...');
+      const ddl3 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '003_multi_tenant_saas.sql'), 'utf8');
+      await client.query('BEGIN');
+      try {
+        await client.query(ddl3);
+        await client.query('COMMIT');
+        console.log('    ✓ Migration 003 committed successfully.');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw new Error(`Migration 003 failed and was rolled back: ${err.message}`);
+      }
+
+      // Grant permissions on new tables to epark_app if user exists
+      try {
+        await client.query('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO epark_app;');
+        await client.query('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO epark_app;');
+        console.log('    ✓ Granted table and sequence permissions to runtime role epark_app.');
+      } catch (permErr) {
+        console.log(`    ℹ Runtime permission grant notice: ${permErr.message}`);
+      }
+
       // Post-DDL Verification
-      console.log('\n--> [DDL-Audit] Verifying All 11 Tables in information_schema...');
+      console.log('\n--> [DDL-Audit] Verifying All Tables in information_schema...');
       const postTables = (await client.query(`
         SELECT table_name FROM information_schema.tables WHERE table_schema = 'public';
       `)).rows.map(r => r.table_name);
       
-      for (const req of REQUIRED_TABLES) {
+      const ALL_SAAS_TABLES = [
+        ...REQUIRED_TABLES,
+        'organizations',
+        'subscription_plans',
+        'subscriptions',
+        'facilities',
+        'zones',
+        'parking_bays',
+        'users',
+        'user_facility_assignments',
+        'invitations',
+        'auth_sessions',
+        'password_reset_tokens',
+        'customer_onboarding_requests',
+        'audit_logs'
+      ];
+
+      for (const req of ALL_SAAS_TABLES) {
         if (!postTables.includes(req)) {
           throw new Error(`Post-migration audit failed: missing expected table public.${req}`);
         }
         console.log(`    ✓ Table verified: public.${req}`);
       }
-      console.log('    ✓ All 11 tables verified present in public schema.');
+      console.log(`    ✓ All ${ALL_SAAS_TABLES.length} tables verified present in public schema.`);
     }
 
     // --------------------------------------------------------------------------
